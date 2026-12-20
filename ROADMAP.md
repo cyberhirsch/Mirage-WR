@@ -33,8 +33,8 @@ Status: **Done**, **Open**, **Planned**, **Idea**.
 | Multiple importance sampling of lights and environment | Planned | Less noise on glossy surfaces |
 | Russian roulette and more bounces | Planned | Today 3 bounces |
 | Variance-guided à-trous denoiser | Done | Spatial SVGF on irradiance, five passes |
-| Temporal denoising for moving cameras | Planned | Reproject the denoised history, as full SVGF does |
-| Neural denoiser for finished stills | Planned | Open Image Denoise weights in the browser (as oidn-web does), as a button for finished images; too slow for live view |
+| Temporal denoising for moving cameras | Done | SVGF mode: reprojected history counts as up to 8 samples |
+| Neural denoiser for finished stills | Done | OIDN mode via oidn-webgpu, on the converged image; weights from a CDN |
 | Own small neural denoiser | Idea | A light network trained on Mirage WR images, fast enough for the live view |
 | Energy compensation for rough metal | Planned | The white furnace test shows a white rough metal sphere visibly darker than the background: single-scatter microfacets lose energy |
 | BVH build in a Web Worker | Planned | Keeps the page responsive while loading |

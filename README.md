@@ -19,9 +19,15 @@ checked against Unreal within 1/3 stop.
   for skinned characters.
 - **Textures**: one texture array per size class (512, 1024, 2048, 4096, 8192), since WebGPU has no bindless
   textures. `addTexture` puts an image in the smallest class that holds it and returns `class * 65536 + layer`.
-- **Denoiser**: an edge-avoiding à-trous wavelet filter guided by variance (the spatial part of SVGF). It
-  filters irradiance (radiance divided by first-hit albedo), so textures stay sharp, stops at normal and depth
-  edges, and follows each pixel's noise, so it fades out by itself as the image converges.
+- **Denoisers** (`post.denoiser`; `post.denoise = false` turns them off):
+  - `'atrous'` (default): an edge-avoiding à-trous wavelet filter guided by variance. It filters irradiance
+    (radiance divided by the mean first-hit albedo), so textures stay sharp, stops at normal and depth
+    edges, and follows each pixel's noise, so it fades out by itself as the image converges.
+  - `'svgf'`: the same plus temporal reprojection. When the camera moves, the last result is reprojected into
+    the new view and counts as up to 8 samples; disoccluded pixels start fresh.
+  - `'oidn'`: Intel Open Image Denoise (via [oidn-webgpu](https://github.com/pissang/oidn-webgpu)) on the
+    converged image, à-trous before that. Library and weights (about 4 MB) load from a CDN on first use;
+    `oidnModuleUrl` and `oidnWeightsUrl` point elsewhere. About 0.3 s at 1557×876 on an RTX 3090.
 - **Resolve**: screen-space skin SSS, white balance, exposure, false colour, zebra; readback as sRGB pixels
   or HDR.
 
@@ -31,7 +37,8 @@ checked against Unreal within 1/3 stop.
 | --- | --- |
 | `mirage.js` | Host side: device, buffers, the passes (trace, denoise, resolve, blit), the public API |
 | `trace.wgsl.js` | WGSL path tracer |
-| `denoise.wgsl.js` | Denoiser: demodulation and variance, then five à-trous passes |
+| `denoise.wgsl.js` | Denoisers: reprojection, demodulation and variance, five à-trous passes, OIDN input |
+| `index.html` | Demo page: seven sample scenes, denoiser choice, about and roadmap |
 | `resolve.wgsl.js` | Resolve (SSS, white balance, exposure, false colour) and blit |
 | `bvh.js` | BVH build and refit |
 | `procedural.js` | Helpers: geometry builder, sphere, cyclorama |
@@ -72,6 +79,21 @@ frame();
 
 Developed inside LightStudio Web (a web port of the Unreal LightStudio portrait-lighting tool), where its 27
 end-to-end tests run; they are not yet part of this repository. See [ROADMAP.md](ROADMAP.md).
+
+## Links
+
+- Demo: [index.html](index.html); serve the folder over HTTP (`python -m http.server`) and open it in a
+  WebGPU browser.
+- [ROADMAP.md](ROADMAP.md)
+- WebGPU: [specification](https://www.w3.org/TR/webgpu/), [WGSL](https://www.w3.org/TR/WGSL/),
+  [browser support](https://caniuse.com/webgpu)
+- Denoising: Dammertz et al. 2010, [Edge-Avoiding À-Trous Wavelet Transform for fast Global Illumination
+  Filtering](https://jo.dreggn.org/home/2010_atrous.pdf); Schied et al. 2017, [Spatiotemporal
+  Variance-Guided Filtering](https://research.nvidia.com/publication/2017-07_spatiotemporal-variance-guided-filtering-real-time-reconstruction-path-traced);
+  [Intel Open Image Denoise](https://www.openimagedenoise.org/), [oidn-webgpu](https://github.com/pissang/oidn-webgpu)
+- Sample scenes: [Cornell box data](https://www.graphics.cornell.edu/online/box/data.html); Veach 1997,
+  [Robust Monte Carlo Methods for Light Transport Simulation](https://graphics.stanford.edu/papers/veach_thesis/)
+- Tone curve: Narkowicz 2015, [ACES Filmic Tone Mapping Curve](https://knarkowicz.wordpress.com/2016/01/06/aces-filmic-tone-mapping-curve/)
 
 ## Lineage
 

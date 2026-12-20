@@ -60,6 +60,8 @@ export class Mirage {
     if (!adapter) throw new Error('No WebGPU adapter');
     const lim = adapter.limits;
     const device = await adapter.requestDevice({
+      // optional features Open Image Denoise uses when present (a device cannot enable them later)
+      requiredFeatures: ['shader-f16', 'subgroups'].filter(f => adapter.features.has(f)),
       requiredLimits: {
         maxStorageBufferBindingSize: lim.maxStorageBufferBindingSize,
         maxBufferSize: lim.maxBufferSize,
@@ -91,6 +93,15 @@ export class Mirage {
     this.resolvePipe = device.createComputePipeline({ layout: 'auto', compute: { module: this.resolveMod, entryPoint: 'main' } });
     this.prepPipe = device.createComputePipeline({ layout: 'auto', compute: { module: this.denoiseMod, entryPoint: 'prep' } });
     this.atrousPipe = device.createComputePipeline({ layout: 'auto', compute: { module: this.denoiseMod, entryPoint: 'atrous' } });
+    this.capturePipe = device.createComputePipeline({ layout: 'auto', compute: { module: this.denoiseMod, entryPoint: 'capture' } });
+    this.packPipe = device.createComputePipeline({ layout: 'auto', compute: { module: this.denoiseMod, entryPoint: 'pack' } });
+    this.camsBuf = device.createBuffer({ size: 128, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    // stand in for the SVGF buffers when unused (two: writable bindings must not alias)
+    this.dummyBufs = [0, 1].map(() => device.createBuffer({ size: 32, usage: GPUBufferUsage.STORAGE }));
+    // Open Image Denoise (post.denoiser = 'oidn'): loaded on first use
+    this.oidnModuleUrl = 'https://esm.sh/oidn-webgpu@0.7.1';
+    this.oidnWeightsUrl = 'https://cdn.jsdelivr.net/gh/pissang/oidn-webgpu@v0.7.1/weights/rt_hdr_alb_nrm.tza';
+    this.oidnAt = -1; this.oidnBusy = null; this.oidnError = null;
     // one small uniform per denoiser pass: prep, then the a-trous steps 1, 2, 4, 8, 16
     this.denoisePasses = 5;
     this.passBufs = Array.from({ length: this.denoisePasses + 1 }, () =>
@@ -111,7 +122,9 @@ export class Mirage {
     this.envTex = device.createTexture({ size: [1, 1], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
     this.envCdf = this.buffer(new Float32Array([1, 1, 1, 1]), GPUBufferUsage.STORAGE);
     this.cam = null; this.frame = 0; this.samples = 0; this.maxSamples = 1024; this.spp = 1; this.maxBounces = 3;
-    this.post = { denoise: true, skin: true, sssRadius: 6, falseColour: false, zebra: 0, wb: [1, 1, 1], exposure: 1 };
+    // denoiser: 'atrous' (spatial), 'svgf' (spatial + temporal reprojection), 'oidn' (Open Image Denoise on the
+    // converged image, a-trous before that); denoise: false switches all of them off
+    this.post = { denoise: true, denoiser: 'atrous', skin: true, sssRadius: 6, falseColour: false, zebra: 0, wb: [1, 1, 1], exposure: 1 };
     this.renderScale = 1; this.clampIndirect = 0;
     this.ensureTextures();
     this.dirtyBind = true;
@@ -297,10 +310,10 @@ export class Mirage {
   setCamera(c) {
     const key = JSON.stringify(c);
     if (key === this.camKey) return;
-    this.camKey = key; this.cam = c; this.reset();
+    this.camKey = key; this.cam = c; this.camMoved = true; this.reset();
   }
 
-  reset() { this.samples = 0; this.fadeNext = 0; this.denoisedAt = -1; }
+  reset() { this.samples = 0; this.fadeNext = 0; this.denoisedAt = -1; this.oidnAt = -1; }
   // moving geometry: keep `keep` of the accumulated history (exponential moving average) instead of a full restart
   fade(keep = this.temporalKeep ?? 0.75) {
     if (!keep || this.samples === 0) { this.reset(); return; }
@@ -312,12 +325,13 @@ export class Mirage {
     if (this.W === w && this.H === h) return;
     this.W = w; this.H = h;
     this.canvas.width = w; this.canvas.height = h;
-    for (const k of ['accumBuf', 'auxBuf', 'hdrBuf', 'denA', 'denB']) this[k]?.destroy();
+    for (const k of ['accumBuf', 'auxBuf', 'hdrBuf', 'denA', 'denB', 'prevAux', 'stateBuf', 'priorBuf']) { this[k]?.destroy(); this[k] = null; }
+    this.oidnAt = -1;
     this.outTex?.destroy();
     this.accumBuf = this.device.createBuffer({ size: w * h * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
     this.auxBuf = this.device.createBuffer({ size: w * h * 48, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });   // 3 vec4 per pixel
-    this.denA = this.device.createBuffer({ size: w * h * 16, usage: GPUBufferUsage.STORAGE });
-    this.denB = this.device.createBuffer({ size: w * h * 16, usage: GPUBufferUsage.STORAGE });
+    this.denA = this.device.createBuffer({ size: w * h * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    this.denB = this.device.createBuffer({ size: w * h * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });   // COPY_DST: OIDN result
     this.passBufs.forEach((b, i) => this.device.queue.writeBuffer(b, 0, new Uint32Array([w, h, i === 0 ? 0 : 1 << (i - 1), 0])));
     this.hdrBuf = this.device.createBuffer({ size: w * h * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
     this.outTex = this.device.createTexture({ size: [w, h], format: 'rgba16float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC });
@@ -355,6 +369,15 @@ export class Mirage {
       layout: this.prepPipe.getBindGroupLayout(0), entries: [
         { binding: 0, resource: { buffer: this.passBufs[0] } }, { binding: 1, resource: { buffer: this.accumBuf } },
         { binding: 2, resource: { buffer: this.auxBuf } }, { binding: 4, resource: { buffer: this.denA } },
+        { binding: 6, resource: { buffer: this.stateBuf || this.dummyBufs[0] } },
+        { binding: 7, resource: { buffer: this.priorBuf || this.dummyBufs[1] } },
+      ],
+    });
+    this.captureBind = this.stateBuf && d.createBindGroup({
+      layout: this.capturePipe.getBindGroupLayout(0), entries: [
+        { binding: 0, resource: { buffer: this.passBufs[0] } }, { binding: 2, resource: { buffer: this.auxBuf } },
+        { binding: 5, resource: { buffer: this.prevAux } }, { binding: 6, resource: { buffer: this.stateBuf } },
+        { binding: 7, resource: { buffer: this.priorBuf } }, { binding: 8, resource: { buffer: this.camsBuf } },
       ],
     });
     this.atrousBinds = Array.from({ length: this.denoisePasses }, (_, i) => d.createBindGroup({
@@ -382,6 +405,7 @@ export class Mirage {
     const halfW = (c.sensorW / 2) / c.focalMm * fd, halfH = halfW * this.H / this.W;
     const lensR = c.dof === false ? 0 : (c.focalMm / 1000) / c.fNumber / 2;
     fv.set([...c.pos, lensR, ...right, halfW, ...up, halfH, ...fwd, fd], 0);
+    this.curCam = { pos: [...c.pos], right, up, fwd, halfW, halfH, fd };
     fu.set([this.W, this.H, this.frame, this.samples], 16);
     fu.set([this.lightCount, this.maxBounces, this.roots[0], this.roots[1]], 20);
     const e = this.env;
@@ -393,12 +417,71 @@ export class Mirage {
 
   writePost() {
     const p = this.post, b = new ArrayBuffer(64), u = new Uint32Array(b), v = new Float32Array(b);
-    u.set([this.W, this.H, p.denoise ? 1 : 0, p.skin ? 1 : 0], 0);
+    const dn = !p.denoise ? 0 : (p.denoiser === 'oidn' && this.oidnAt === this.samples ? 2 : 1);
+    u.set([this.W, this.H, dn, p.skin ? 1 : 0], 0);
     v.set([...p.wb, p.exposure, p.falseColour ? 1 : 0, p.zebra || 0, p.sssRadius, performance.now() / 1000], 4);
     this.device.queue.writeBuffer(this.postBuf, 0, b);
   }
 
   get converged() { return this.samples >= this.maxSamples; }
+
+  // SVGF buffers, allocated on first use: the aux of the frame before a move, the integrated result, the prior
+  ensureTemporal() {
+    if (this.stateBuf) return;
+    const n = this.W * this.H, S = GPUBufferUsage.STORAGE;
+    this.prevAux = this.device.createBuffer({ size: n * 48, usage: S | GPUBufferUsage.COPY_DST });
+    this.stateBuf = this.device.createBuffer({ size: n * 32, usage: S });
+    this.priorBuf = this.device.createBuffer({ size: n * 32, usage: S });
+    this.dirtyBind = true;
+  }
+
+  writeCams(prev) {
+    const c = this.curCam, p = prev || c, v = new Float32Array(32);
+    v.set([...c.pos, c.halfW, ...c.right, c.halfH, ...c.up, c.fd, ...c.fwd, prev ? 1 : 0], 0);
+    v.set([...p.pos, p.halfW, ...p.right, p.halfH, ...p.up, p.fd, ...p.fwd, 0], 16);
+    this.device.queue.writeBuffer(this.camsBuf, 0, v);
+  }
+
+  // Open Image Denoise on the current image (post.denoiser = 'oidn' runs it by itself once converged).
+  // Loads oidn-webgpu and its weights on first use (this.oidnModuleUrl, this.oidnWeightsUrl).
+  denoiseOIDN() {
+    if (this.oidnBusy) return this.oidnBusy;
+    const run = async () => {
+      const W = this.W, H = this.H, at = this.samples, d = this.device;
+      if (!this.oidn) {
+        const mod = await import(this.oidnModuleUrl);
+        this.oidn = await mod.loadDenoiser(this.oidnWeightsUrl, { device: d, hdr: true });
+      }
+      if (!this.oidnIn || this.oidnIn.W !== W || this.oidnIn.H !== H) {
+        this.oidnIn?.bufs.forEach(b => b.destroy());
+        const bufs = [0, 1, 2].map(() => d.createBuffer({ size: W * H * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC }));
+        this.oidnIn = { W, H, bufs };
+      }
+      const [col, alb, nrm] = this.oidnIn.bufs;
+      const bg = d.createBindGroup({
+        layout: this.packPipe.getBindGroupLayout(0), entries: [
+          { binding: 0, resource: { buffer: this.passBufs[0] } }, { binding: 1, resource: { buffer: this.accumBuf } },
+          { binding: 2, resource: { buffer: this.auxBuf } }, { binding: 9, resource: { buffer: col } },
+          { binding: 10, resource: { buffer: alb } }, { binding: 11, resource: { buffer: nrm } },
+        ],
+      });
+      const enc = d.createCommandEncoder(), p = enc.beginComputePass();
+      p.setPipeline(this.packPipe); p.setBindGroup(0, bg); p.dispatchWorkgroups(Math.ceil(W / 8), Math.ceil(H / 8)); p.end();
+      d.queue.submit([enc.finish()]);
+      const img = b => ({ data: b, width: W, height: H });
+      const res = await this.oidn.denoise({ color: img(col), albedo: img(alb), normal: img(nrm) }, { inputScale: this.post.exposure || 1, priority: 'throughput' });   // 'responsive' slices it into 16 ms parts: 100x slower
+      if (this.W !== W || this.H !== H || this.samples !== at) return false;   // the image moved on meanwhile
+      const e2 = d.createCommandEncoder();
+      e2.copyBufferToBuffer(res.output.data, 0, this.denoisedBuf(), 0, W * H * 16);
+      d.queue.submit([e2.finish()]);
+      this.denoisedAt = at; this.oidnAt = at;
+      return true;
+    };
+    this.oidnBusy = run()
+      .catch(e => { this.oidnError = String(e?.message || e); console.warn('Mirage WR: OIDN failed', e); return false; })
+      .finally(() => { this.oidnBusy = null; });
+    return this.oidnBusy;
+  }
 
   // the buffer the last a-trous pass writes (passes alternate A -> B, B -> A)
   denoisedBuf() { return this.denoisePasses % 2 ? this.denB : this.denA; }
@@ -406,14 +489,29 @@ export class Mirage {
   // trace (if not converged), resolve and present
   render() {
     if (!this.W || this.lost) return;
+    const mode = this.post.denoise ? (this.post.denoiser || 'atrous') : 'off';
+    const temporal = mode === 'svgf';
+    if (temporal) this.ensureTemporal();
     this.bind();
     const d = this.device, enc = d.createCommandEncoder();
     const gx = Math.ceil(this.W / 8), gy = Math.ceil(this.H / 8);
+    d.queue.writeBuffer(this.passBufs[0], 12, new Uint32Array([temporal ? 1 : 0]));
+    const restart = this.samples === 0;
     if (!this.converged && this.writeFrame()) {
-      const p = enc.beginComputePass(); p.setPipeline(this.tracePipe); p.setBindGroup(0, this.traceBind); p.dispatchWorkgroups(gx, gy); p.end();
+      // SVGF: on a restart keep the old geometry, then reproject the old result into the new view
+      const reproject = temporal && restart && this.captureBind;
+      if (reproject) {
+        this.writeCams(this.camMoved && this.lastCam ? this.lastCam : null);
+        enc.copyBufferToBuffer(this.auxBuf, 0, this.prevAux, 0, this.W * this.H * 48);
+      }
+      const p = enc.beginComputePass(); p.setPipeline(this.tracePipe); p.setBindGroup(0, this.traceBind); p.dispatchWorkgroups(gx, gy);
+      if (reproject) { p.setPipeline(this.capturePipe); p.setBindGroup(0, this.captureBind); p.dispatchWorkgroups(gx, gy); }
+      p.end();
       this.samples += this.spp; this.frame++;
+      this.lastCam = this.curCam; this.camMoved = false;
     }
-    if (!this.post.denoise) this.denoisedAt = -1;
+    if (mode === 'oidn' && this.converged && this.oidnAt !== this.samples && !this.oidnBusy && !this.oidnError) this.denoiseOIDN();
+    if (mode === 'off') this.denoisedAt = -1;
     else if (this.denoisedAt !== this.samples) {
       // only when there are new samples: a converged image is not filtered again every frame
       const q = enc.beginComputePass();

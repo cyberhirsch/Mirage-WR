@@ -11,13 +11,14 @@ struct Post {
 @group(0) @binding(2) var<storage, read> aux: array<vec4f>;
 @group(0) @binding(3) var outTex: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(4) var<storage, read_write> hdr: array<vec4f>;   // linear, exposed, before tonemap (for meter/histogram/export)
-@group(0) @binding(5) var<storage, read> den: array<vec4f>;         // denoised irradiance (when size.z = 1)
+@group(0) @binding(5) var<storage, read> den: array<vec4f>;         // denoised irradiance (size.z = 1) or radiance (2)
 
 fn rad(x: i32, y: i32) -> vec3f {
   let W = i32(P.size.x); let H = i32(P.size.y);
   let p = u32(clamp(y, 0, H - 1) * W + clamp(x, 0, W - 1));
   let a = accum[p];
   if (P.size.z == 1u) { return den[p].rgb * max(aux[3u * p + 2u].yzw / max(a.w, 1.0), vec3f(0.02)); }
+  if (P.size.z == 2u) { return den[p].rgb; }   // Open Image Denoise: full radiance
   return a.rgb / max(a.w, 1.0);
 }
 
