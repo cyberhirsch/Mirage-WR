@@ -1,6 +1,7 @@
 // Mirage Web Renderer 0.5 — host side. Raw WebGPU: owns the device, buffers and the three passes (trace, resolve, blit).
 import { TRACE_WGSL } from './trace.wgsl.js';
 import { RESOLVE_WGSL, BLIT_WGSL } from './resolve.wgsl.js';
+import { DENOISE_WGSL } from './denoise.wgsl.js';
 import { buildBVH, refitBVH } from './bvh.js';
 
 export const MIRAGE_NAME = 'Mirage Web Renderer', MIRAGE_VERSION = '0.5';
@@ -80,13 +81,20 @@ export class Mirage {
     this.traceMod = device.createShaderModule({ code: TRACE_WGSL });
     this.resolveMod = device.createShaderModule({ code: RESOLVE_WGSL });
     this.blitMod = device.createShaderModule({ code: BLIT_WGSL });
-    for (const [n, mod] of [['trace', this.traceMod], ['resolve', this.resolveMod]]) {
+    this.denoiseMod = device.createShaderModule({ code: DENOISE_WGSL });
+    for (const [n, mod] of [['trace', this.traceMod], ['resolve', this.resolveMod], ['denoise', this.denoiseMod]]) {
       const info = await mod.getCompilationInfo();
       const errs = info.messages.filter(x => x.type === 'error');
       if (errs.length) throw new Error(n + ' shader: ' + errs.map(e => `${e.lineNum}:${e.linePos} ${e.message}`).join('\n'));
     }
     this.tracePipe = device.createComputePipeline({ layout: 'auto', compute: { module: this.traceMod, entryPoint: 'main' } });
     this.resolvePipe = device.createComputePipeline({ layout: 'auto', compute: { module: this.resolveMod, entryPoint: 'main' } });
+    this.prepPipe = device.createComputePipeline({ layout: 'auto', compute: { module: this.denoiseMod, entryPoint: 'prep' } });
+    this.atrousPipe = device.createComputePipeline({ layout: 'auto', compute: { module: this.denoiseMod, entryPoint: 'atrous' } });
+    // one small uniform per denoiser pass: prep, then the a-trous steps 1, 2, 4, 8, 16
+    this.denoisePasses = 5;
+    this.passBufs = Array.from({ length: this.denoisePasses + 1 }, () =>
+      device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
     this.blitPipe = device.createRenderPipeline({
       layout: 'auto', vertex: { module: this.blitMod, entryPoint: 'vs' },
       fragment: { module: this.blitMod, entryPoint: 'fs', targets: [{ format: this.format }] },
@@ -292,7 +300,7 @@ export class Mirage {
     this.camKey = key; this.cam = c; this.reset();
   }
 
-  reset() { this.samples = 0; this.fadeNext = 0; }
+  reset() { this.samples = 0; this.fadeNext = 0; this.denoisedAt = -1; }
   // moving geometry: keep `keep` of the accumulated history (exponential moving average) instead of a full restart
   fade(keep = this.temporalKeep ?? 0.75) {
     if (!keep || this.samples === 0) { this.reset(); return; }
@@ -304,13 +312,17 @@ export class Mirage {
     if (this.W === w && this.H === h) return;
     this.W = w; this.H = h;
     this.canvas.width = w; this.canvas.height = h;
-    for (const k of ['accumBuf', 'auxBuf', 'hdrBuf']) this[k]?.destroy();
+    for (const k of ['accumBuf', 'auxBuf', 'hdrBuf', 'denA', 'denB']) this[k]?.destroy();
     this.outTex?.destroy();
     this.accumBuf = this.device.createBuffer({ size: w * h * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
-    this.auxBuf = this.device.createBuffer({ size: w * h * 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    this.auxBuf = this.device.createBuffer({ size: w * h * 48, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });   // 3 vec4 per pixel
+    this.denA = this.device.createBuffer({ size: w * h * 16, usage: GPUBufferUsage.STORAGE });
+    this.denB = this.device.createBuffer({ size: w * h * 16, usage: GPUBufferUsage.STORAGE });
+    this.passBufs.forEach((b, i) => this.device.queue.writeBuffer(b, 0, new Uint32Array([w, h, i === 0 ? 0 : 1 << (i - 1), 0])));
     this.hdrBuf = this.device.createBuffer({ size: w * h * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
     this.outTex = this.device.createTexture({ size: [w, h], format: 'rgba16float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC });
     this.dirtyBind = true; this.reset();
+    this.blank = true;   // the new output image holds nothing until the next render()
   }
 
   bind() {
@@ -335,9 +347,24 @@ export class Mirage {
       layout: this.resolvePipe.getBindGroupLayout(0), entries: [
         { binding: 0, resource: { buffer: this.postBuf } }, { binding: 1, resource: { buffer: this.accumBuf } },
         { binding: 2, resource: { buffer: this.auxBuf } }, { binding: 3, resource: this.outTex.createView() },
-        { binding: 4, resource: { buffer: this.hdrBuf } },
+        { binding: 4, resource: { buffer: this.hdrBuf } }, { binding: 5, resource: { buffer: this.denoisedBuf() } },
       ],
     });
+    // denoiser: prep writes A, then the a-trous passes ping-pong A -> B -> A ...
+    this.prepBind = d.createBindGroup({
+      layout: this.prepPipe.getBindGroupLayout(0), entries: [
+        { binding: 0, resource: { buffer: this.passBufs[0] } }, { binding: 1, resource: { buffer: this.accumBuf } },
+        { binding: 2, resource: { buffer: this.auxBuf } }, { binding: 4, resource: { buffer: this.denA } },
+      ],
+    });
+    this.atrousBinds = Array.from({ length: this.denoisePasses }, (_, i) => d.createBindGroup({
+      layout: this.atrousPipe.getBindGroupLayout(0), entries: [
+        { binding: 0, resource: { buffer: this.passBufs[i + 1] } }, { binding: 2, resource: { buffer: this.auxBuf } },
+        { binding: 3, resource: { buffer: i % 2 ? this.denB : this.denA } },
+        { binding: 4, resource: { buffer: i % 2 ? this.denA : this.denB } },
+      ],
+    }));
+    this.denoisedAt = -1;
     this.blitBind = d.createBindGroup({
       layout: this.blitPipe.getBindGroupLayout(0), entries: [
         { binding: 0, resource: this.outTex.createView() },
@@ -366,13 +393,15 @@ export class Mirage {
 
   writePost() {
     const p = this.post, b = new ArrayBuffer(64), u = new Uint32Array(b), v = new Float32Array(b);
-    const lowSamples = this.samples < 64;
-    u.set([this.W, this.H, p.denoise && lowSamples ? 1 : 0, p.skin ? 1 : 0], 0);
+    u.set([this.W, this.H, p.denoise ? 1 : 0, p.skin ? 1 : 0], 0);
     v.set([...p.wb, p.exposure, p.falseColour ? 1 : 0, p.zebra || 0, p.sssRadius, performance.now() / 1000], 4);
     this.device.queue.writeBuffer(this.postBuf, 0, b);
   }
 
   get converged() { return this.samples >= this.maxSamples; }
+
+  // the buffer the last a-trous pass writes (passes alternate A -> B, B -> A)
+  denoisedBuf() { return this.denoisePasses % 2 ? this.denB : this.denA; }
 
   // trace (if not converged), resolve and present
   render() {
@@ -384,16 +413,28 @@ export class Mirage {
       const p = enc.beginComputePass(); p.setPipeline(this.tracePipe); p.setBindGroup(0, this.traceBind); p.dispatchWorkgroups(gx, gy); p.end();
       this.samples += this.spp; this.frame++;
     }
+    if (!this.post.denoise) this.denoisedAt = -1;
+    else if (this.denoisedAt !== this.samples) {
+      // only when there are new samples: a converged image is not filtered again every frame
+      const q = enc.beginComputePass();
+      q.setPipeline(this.prepPipe); q.setBindGroup(0, this.prepBind); q.dispatchWorkgroups(gx, gy);
+      q.setPipeline(this.atrousPipe);
+      for (const b of this.atrousBinds) { q.setBindGroup(0, b); q.dispatchWorkgroups(gx, gy); }
+      q.end();
+      this.denoisedAt = this.samples;
+    }
     this.writePost();
     const r = enc.beginComputePass(); r.setPipeline(this.resolvePipe); r.setBindGroup(0, this.resolveBind); r.dispatchWorkgroups(gx, gy); r.end();
     const view = this.ctx.getCurrentTexture().createView();
     const bp = enc.beginRenderPass({ colorAttachments: [{ view, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }] });
     bp.setPipeline(this.blitPipe); bp.setBindGroup(0, this.blitBind); bp.draw(3); bp.end();
+    this.blank = false;
     d.queue.submit([enc.finish()]);
   }
 
   // RGBA8 sRGB pixels of the current displayed (tone-mapped) image
   async readPixels() {
+    if (this.blank) this.render();   // read right after a resize: draw a frame first, not an empty image
     const W = this.W, H = this.H, bpr = Math.ceil(W * 8 / 256) * 256;
     const buf = this.device.createBuffer({ size: bpr * H, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
     const enc = this.device.createCommandEncoder();
@@ -412,6 +453,7 @@ export class Mirage {
 
   // linear exposed HDR (Float32Array rgba) for metering, histogram and false colour
   async readHDR() {
+    if (this.blank) this.render();
     const n = this.W * this.H * 16;
     const buf = this.device.createBuffer({ size: n, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
     const enc = this.device.createCommandEncoder();

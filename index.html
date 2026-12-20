@@ -99,7 +99,7 @@
     <select id="maxS"><option>64</option><option>256</option><option selected>1024</option><option>4096</option></select></div>
   <div class="row"><span>Resolution</span>
     <select id="scale"><option value="0.5">50 %</option><option value="0.75">75 %</option><option value="1" selected>100 %</option></select></div>
-  <div class="row"><span>Denoise below 64 samples</span><input id="denoise" type="checkbox" checked></div>
+  <div class="row"><span>Denoise</span><input id="denoise" type="checkbox" checked></div>
   <button class="btn" id="save">Save PNG</button>
 </aside>
 <main>
@@ -131,8 +131,10 @@
       skinned characters.</li>
     <li><strong>Textures</strong>: one texture array per size class from 512 to 8192, since WebGPU has no bindless
       textures.</li>
-    <li><strong>Resolve</strong>: denoising at low sample counts, screen-space skin SSS, white balance, exposure,
-      false colour and zebra; readback as sRGB pixels or HDR.</li>
+    <li><strong>Denoiser</strong>: a variance-guided à-trous wavelet filter (the spatial part of SVGF) on
+      irradiance, so textures stay sharp; it fades out by itself as the image converges.</li>
+    <li><strong>Resolve</strong>: screen-space skin SSS, white balance, exposure, false colour and zebra;
+      readback as sRGB pixels or HDR.</li>
   </ul>
 
   <h3>The demo scenes</h3>
@@ -404,8 +406,8 @@ const $ = id => document.getElementById(id);
 const problem = await webgpuAvailable();
 if (problem) { fail(problem + ' Mirage WR needs a browser with WebGPU (Chrome or Edge 113+, Safari 26+).'); throw new Error(problem); }
 
-let r;
-try { r = await Mirage.create(canvas); } catch (e) { fail(String(e.message || e)); throw e; }
+let r;  // also window.mirageWR, for the console
+try { r = await Mirage.create(canvas); window.mirageWR = r; } catch (e) { fail(String(e.message || e)); throw e; }
 
 let current = 0, t0 = performance.now(), aspect = 16 / 9;
 

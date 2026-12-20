@@ -1,4 +1,5 @@
-// Resolve: average -> skin subsurface blur -> denoise (optional) -> white balance, exposure -> ACES -> display.
+// Resolve: average (or the denoiser's result, denoise.wgsl.js) -> skin subsurface blur -> white balance,
+// exposure -> ACES -> display.
 export const RESOLVE_WGSL = /* wgsl */`
 struct Post {
   size: vec4u,        // width, height, denoise (0/1), skin sss (0/1)
@@ -10,11 +11,13 @@ struct Post {
 @group(0) @binding(2) var<storage, read> aux: array<vec4f>;
 @group(0) @binding(3) var outTex: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(4) var<storage, read_write> hdr: array<vec4f>;   // linear, exposed, before tonemap (for meter/histogram/export)
+@group(0) @binding(5) var<storage, read> den: array<vec4f>;         // denoised irradiance (when size.z = 1)
 
 fn rad(x: i32, y: i32) -> vec3f {
   let W = i32(P.size.x); let H = i32(P.size.y);
   let p = u32(clamp(y, 0, H - 1) * W + clamp(x, 0, W - 1));
   let a = accum[p];
+  if (P.size.z == 1u) { return den[p].rgb * max(aux[3u * p + 2u].yzw / max(a.w, 1.0), vec3f(0.02)); }
   return a.rgb / max(a.w, 1.0);
 }
 
@@ -45,12 +48,12 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let x = i32(gid.x); let y = i32(gid.y);
   let pix = gid.y * W + gid.x;
   var c = rad(x, y);
-  let a0 = aux[2u * pix]; let n0 = aux[2u * pix + 1u];
+  let a0 = aux[3u * pix]; let n0 = aux[3u * pix + 1u];
 
-  // denoise / skin blur: edge-aware gather on demodulated radiance
+  // skin: edge-aware subsurface blur on demodulated radiance
   let skin = n0.w;
   let doSkin = P.size.w == 1u && skin > 0.0;
-  if (P.size.z == 1u || doSkin) {
+  if (doSkin) {
     let alb0 = max(a0.rgb, vec3f(0.02));
     var acc = vec3f(0.0); var wsum = 0.0;
     let R = select(2, i32(max(P.view.z, 1.0)), doSkin);
@@ -59,7 +62,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       for (var i = -R; i <= R; i += step) {
         let xx = clamp(x + i, 0, i32(W) - 1); let yy = clamp(y + j, 0, i32(H) - 1);
         let q = u32(yy * i32(W) + xx);
-        let a1 = aux[2u * q]; let n1 = aux[2u * q + 1u];
+        let a1 = aux[3u * q]; let n1 = aux[3u * q + 1u];
         let wn = pow(max(dot(n0.xyz, n1.xyz), 0.0), select(64.0, 4.0, doSkin));
         let wd = exp(-abs(a1.w - a0.w) / max(0.02 * a0.w, 1e-3));
         let r2 = f32(i * i + j * j);

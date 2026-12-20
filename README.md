@@ -19,16 +19,20 @@ checked against Unreal within 1/3 stop.
   for skinned characters.
 - **Textures**: one texture array per size class (512, 1024, 2048, 4096, 8192), since WebGPU has no bindless
   textures. `addTexture` puts an image in the smallest class that holds it and returns `class * 65536 + layer`.
-- **Resolve**: denoise at low sample counts, screen-space skin SSS, white balance, exposure, false colour,
-  zebra; readback as sRGB pixels or HDR.
+- **Denoiser**: an edge-avoiding à-trous wavelet filter guided by variance (the spatial part of SVGF). It
+  filters irradiance (radiance divided by first-hit albedo), so textures stay sharp, stops at normal and depth
+  edges, and follows each pixel's noise, so it fades out by itself as the image converges.
+- **Resolve**: screen-space skin SSS, white balance, exposure, false colour, zebra; readback as sRGB pixels
+  or HDR.
 
 ## Files
 
 | File | Content |
 | --- | --- |
-| `mirage.js` | Host side: device, buffers, the three passes (trace, resolve, blit), the public API |
+| `mirage.js` | Host side: device, buffers, the passes (trace, denoise, resolve, blit), the public API |
 | `trace.wgsl.js` | WGSL path tracer |
-| `resolve.wgsl.js` | Resolve (denoise, SSS, white balance, exposure, false colour) and blit |
+| `denoise.wgsl.js` | Denoiser: demodulation and variance, then five à-trous passes |
+| `resolve.wgsl.js` | Resolve (SSS, white balance, exposure, false colour) and blit |
 | `bvh.js` | BVH build and refit |
 | `procedural.js` | Helpers: geometry builder, sphere, cyclorama |
 

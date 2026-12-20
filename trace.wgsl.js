@@ -24,7 +24,7 @@ struct Frame {
 @group(0) @binding(4) var<storage, read> mats: array<vec4f>;     // 4 per material
 @group(0) @binding(5) var<storage, read> lights: array<vec4f>;   // 6 per light
 @group(0) @binding(6) var<storage, read_write> accum: array<vec4f>;
-@group(0) @binding(7) var<storage, read_write> aux: array<vec4f>; // 2 per pixel: albedo+depth, normal+skin
+@group(0) @binding(7) var<storage, read_write> aux: array<vec4f>; // 3 per pixel: albedo+depth, normal+skin, (luminance moment, albedo sum)
 @group(0) @binding(8) var tex512: texture_2d_array<f32>;          // texture arrays by size class (mirage.js TEX_SIZES)
 @group(0) @binding(9) var samp: sampler;
 @group(0) @binding(10) var envTex: texture_2d<f32>;
@@ -455,6 +455,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let nL = F.counts.x;
   let spp = max(1u, u32(F.misc.x));
   var sum = vec3f(0.0);
+  var sumL2 = 0.0;   // sum of squared sample luminance, for the denoiser's variance
+  var albSum = vec3f(0.0);   // first-hit albedo of every sample: the denoiser remodulates with its mean
   var firstAlb = vec3f(0.0); var firstN = vec3f(0.0); var firstD = 0.0; var firstSkin = 0.0;
 
   for (var sIdx = 0u; sIdx < spp; sIdx++) {
@@ -497,6 +499,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
       }
       let s = surface(h, o, d);
       let wo = -d;
+      if (bounce == 0u) { albSum += s.albedo; }
       if (bounce == 0u && sIdx == 0u) {
         firstAlb = s.albedo; firstN = s.n; firstD = h.t; firstSkin = select(0.0, s.sss, s.kind == 1u);
       }
@@ -534,18 +537,24 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     }
     if (F.misc.y > 0.0) { let m = max(Lo.r, max(Lo.g, Lo.b)); if (m > F.misc.y) { Lo *= F.misc.y / m; } }
     sum += Lo;
+    let lumS = dot(Lo, vec3f(0.2126, 0.7152, 0.0722));
+    sumL2 += lumS * lumS;
   }
   // NaN / Inf guard: one bad sample must not poison the accumulation (and the denoiser around it)
   let bits = bitcast<vec3u>(sum) & vec3u(0x7f800000u);
-  if (any(bits == vec3u(0x7f800000u))) { sum = vec3f(0.0); }
+  if (any(bits == vec3u(0x7f800000u))) { sum = vec3f(0.0); sumL2 = 0.0; }
+  if ((bitcast<u32>(sumL2) & 0x7f800000u) == 0x7f800000u) { sumL2 = 0.0; }
   let reset = F.size.w == 0u;
   var prev = select(accum[pix], vec4f(0.0), reset);
   // temporal fade (moving subject): keep a fraction of the history instead of restarting from zero
   if (F.misc.z > 0.0) { prev *= F.misc.z; }
   accum[pix] = prev + vec4f(sum, f32(spp));
+  var prevM = select(aux[3u * pix + 2u], vec4f(0.0), reset);
+  if (F.misc.z > 0.0) { prevM *= F.misc.z; }
+  aux[3u * pix + 2u] = prevM + vec4f(sumL2, albSum);
   if (reset || F.size.w < 1u || F.misc.z > 0.0) {
-    aux[2u * pix] = vec4f(firstAlb, firstD);
-    aux[2u * pix + 1u] = vec4f(firstN, firstSkin);
+    aux[3u * pix] = vec4f(firstAlb, firstD);
+    aux[3u * pix + 1u] = vec4f(firstN, firstSkin);
   }
 }
 `;
