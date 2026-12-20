@@ -1,0 +1,485 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mirage WR Demo</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400&display=swap">
+<style>
+  :root {
+    --bg: #0b0c0e; --panel: #131519; --line: #23262c; --text: #e6e8eb; --dim: #8a9099; --accent: #7fc7ff;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 Inter, system-ui, sans-serif; }
+  header { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 24px; height: 52px; padding: 0 20px;
+    background: rgba(11,12,14,.92); border-bottom: 1px solid var(--line); backdrop-filter: blur(6px); }
+  header .brand { font-weight: 600; }
+  header .brand span { color: var(--dim); font-weight: 400; margin-left: 8px; }
+  header nav { display: flex; gap: 18px; margin-left: auto; }
+  header a { color: var(--dim); text-decoration: none; }
+  header a:hover { color: var(--accent); }
+  .demo { display: grid; grid-template-columns: 300px 1fr; height: calc(100vh - 52px); border-bottom: 1px solid var(--line); }
+  .doc { max-width: 920px; margin: 0 auto; padding: 56px 24px; }
+  .doc + .doc { border-top: 1px solid var(--line); }
+  .doc h2 { font-size: 22px; font-weight: 600; margin: 0 0 6px; }
+  .doc h3 { font-size: 15px; font-weight: 600; margin: 32px 0 8px; color: var(--accent); }
+  .doc p, .doc li { color: #c9ccd1; }
+  .doc ul { padding-left: 20px; }
+  .doc li { margin: 4px 0; }
+  .doc code, .doc pre { font-family: 'JetBrains Mono', monospace; font-size: 12.5px; }
+  .doc code { background: var(--panel); padding: 1px 5px; }
+  .doc pre { background: var(--panel); border: 1px solid var(--line); padding: 14px 16px; overflow-x: auto; line-height: 1.55; }
+  .doc pre code { background: none; padding: 0; }
+  .doc table { width: 100%; border-collapse: collapse; margin: 8px 0 4px; font-size: 13px; }
+  .doc th, .doc td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  .doc th { color: var(--dim); font-weight: 500; font-size: 12px; }
+  .doc td:first-child { width: 42%; }
+  .status { font-size: 11px; padding: 2px 7px; border: 1px solid var(--line); white-space: nowrap; }
+  .status.done { color: #8fd694; border-color: #2c4a30; }
+  .status.open { color: #f2c46b; border-color: #4d3d1d; }
+  .status.planned { color: var(--accent); border-color: #24435a; }
+  .status.idea { color: var(--dim); }
+  .lede { font-size: 16px; color: var(--text) !important; max-width: 720px; }
+  footer { color: var(--dim); font-size: 12px; text-align: center; padding: 28px; border-top: 1px solid var(--line); }
+  footer a { color: var(--dim); }
+  aside { background: var(--panel); border-right: 1px solid var(--line); padding: 20px; overflow-y: auto; }
+  h1 { font-size: 16px; font-weight: 600; margin: 0 0 2px; }
+  .sub { color: var(--dim); font-size: 12px; margin-bottom: 20px; }
+  .label { font-size: 11px; color: var(--dim); text-transform: uppercase; letter-spacing: .06em; margin: 18px 0 8px; }
+  .scenes { display: grid; gap: 4px; }
+  .scenes button { text-align: left; background: transparent; color: var(--text); border: 1px solid var(--line);
+    padding: 8px 10px; font: inherit; cursor: pointer; }
+  .scenes button:hover { border-color: #3a3f47; }
+  .scenes button.on { border-color: var(--accent); color: var(--accent); }
+  .about { color: var(--dim); font-size: 12px; margin-top: 10px; min-height: 64px; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 8px 0; }
+  .row input[type=range] { flex: 1; accent-color: var(--accent); }
+  .row select { background: var(--bg); color: var(--text); border: 1px solid var(--line); padding: 4px 6px; font: inherit; }
+  .val { font-family: 'JetBrains Mono', monospace; font-size: 12px; color: var(--dim); min-width: 44px; text-align: right; }
+  .btn { width: 100%; margin-top: 12px; background: transparent; color: var(--text); border: 1px solid var(--line); padding: 8px; font: inherit; cursor: pointer; }
+  .btn:hover { border-color: var(--accent); }
+  main { position: relative; display: flex; align-items: center; justify-content: center; padding: 24px; min-width: 0; }
+  #view { max-width: 100%; max-height: 100%; aspect-ratio: 16 / 9; width: 100%; background: #000; display: block; }
+  #stats { position: absolute; left: 24px; bottom: 24px; font: 12px 'JetBrains Mono', monospace; color: var(--dim);
+    background: rgba(0,0,0,.55); padding: 6px 10px; }
+  #error { display: none; position: absolute; inset: 0; align-items: center; justify-content: center; padding: 40px; text-align: center; color: var(--text); }
+  @media (max-width: 760px) {
+    .demo { grid-template-columns: 1fr; grid-template-rows: auto 1fr; height: auto; }
+    header { gap: 12px; padding: 0 16px; }
+    header .brand span { display: none; }
+    .doc { padding: 40px 16px; }
+    .doc td:first-child { width: auto; }
+    aside { border-right: none; border-bottom: 1px solid var(--line); padding: 16px; }
+    main { padding: 16px; min-height: 60vh; }
+    #stats { left: 16px; bottom: 16px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">Mirage WR<span>Mirage Web Renderer</span></div>
+  <nav><a href="#demo">Demo</a><a href="#about">About</a><a href="#roadmap">Roadmap</a>
+    <a href="https://github.com/cyberhirsch/Mirage-WR">GitHub</a></nav>
+</header>
+<section class="demo" id="demo">
+<aside>
+  <h1>Demo</h1>
+  <div class="sub">Live in your browser · WebGPU path tracing</div>
+
+  <div class="label">Scene</div>
+  <div class="scenes" id="scenes"></div>
+  <div class="about" id="about"></div>
+
+  <div class="label">Render</div>
+  <div class="row"><span>Exposure</span><input id="ev" type="range" min="-6" max="6" step="0.1" value="0"><span class="val" id="evV">0.0 EV</span></div>
+  <div class="row"><span>Bounces</span><input id="bounces" type="range" min="1" max="32" step="1" value="8"><span class="val" id="bouncesV">8</span></div>
+  <div class="row"><span>Samples</span>
+    <select id="maxS"><option>64</option><option>256</option><option selected>1024</option><option>4096</option></select></div>
+  <div class="row"><span>Resolution</span>
+    <select id="scale"><option value="0.5">50 %</option><option value="0.75">75 %</option><option value="1" selected>100 %</option></select></div>
+  <div class="row"><span>Denoise below 64 samples</span><input id="denoise" type="checkbox" checked></div>
+  <button class="btn" id="save">Save PNG</button>
+</aside>
+<main>
+  <canvas id="view"></canvas>
+  <div id="stats"></div>
+  <div id="error"></div>
+</main>
+</section>
+
+<section class="doc" id="about">
+  <h2>About</h2>
+  <p class="lede">Mirage WR is a progressive path tracer for the browser, written in raw WebGPU: WGSL compute
+    shaders and a small JavaScript host, with no framework and no build step. It was built for portrait lighting,
+    with photometric lights, skin, hair cards and eyes, and its lighting is checked against Unreal within a third
+    of a stop.</p>
+  <p>It belongs to the Mirage family: <strong>Mirage RS</strong>, a CUDA/OptiX path tracer for Blender;
+    <strong>Mirage RT</strong>, its real-time mode; <strong>Mirage NPR</strong>, its stylised mode; and
+    <strong>Mirage WR</strong>, this renderer for the web. Mirage WR shares no code with the others.</p>
+
+  <h3>Features</h3>
+  <ul>
+    <li><strong>Lights</strong>: five photometric shapes (sphere, rectangle, polygon, ring, dish) in nits, with
+      spot cones, barn doors and visibility to the camera.</li>
+    <li><strong>Materials</strong>: standard (roughness, metallic, specular F0), skin with subsurface scattering,
+      alpha-tested cards for hair, brows and lashes, cornea and housing types; albedo, normal and roughness maps.</li>
+    <li><strong>Environment</strong>: HDR equirectangular maps with importance sampling, or a flat colour.</li>
+    <li><strong>Camera</strong>: physical (focal length, sensor size, f-number, focus distance) with depth of field.</li>
+    <li><strong>Geometry</strong>: binned-SAH BVH; a static set plus a dynamic set that refits every frame for
+      skinned characters.</li>
+    <li><strong>Textures</strong>: one texture array per size class from 512 to 8192, since WebGPU has no bindless
+      textures.</li>
+    <li><strong>Resolve</strong>: denoising at low sample counts, screen-space skin SSS, white balance, exposure,
+      false colour and zebra; readback as sRGB pixels or HDR.</li>
+  </ul>
+
+  <h3>The demo scenes</h3>
+  <ul>
+    <li><strong>Cornell Box</strong>: the original Cornell box, built from its published measurements.</li>
+    <li><strong>Veach MIS</strong>: after Eric Veach's test of multiple importance sampling: glossy plates and
+      lights of equal power and very different size.</li>
+    <li><strong>Material Grid</strong>: roughness from 0.05 to 1.0 for white, red and gold.</li>
+    <li><strong>White Furnace</strong>: an energy test. Both spheres should vanish; today the rough metal sphere
+      stays visibly darker, so rough metal still loses energy (see the roadmap).</li>
+    <li><strong>Depth of Field</strong>: a tabletop row of spheres at f/1.4.</li>
+    <li><strong>Light Shapes</strong>: the five light shapes mirrored in a glossy floor.</li>
+  </ul>
+
+  <h3>Usage</h3>
+  <p>ES modules, no build step. Needs a browser with WebGPU (Chrome or Edge 113+, Safari 26+), served over HTTP
+    (for example <code>python -m http.server</code> in the repository folder).</p>
+<pre><code>import { Mirage, webgpuAvailable } from './mirage.js';
+
+const problem = await webgpuAvailable();
+if (problem) throw new Error(problem);
+
+const r = await Mirage.create(canvas);
+r.resize(canvas.width, canvas.height);
+r.setStatic({ pos, nrm, uv, mat });      // per triangle: 9, 9, 6 and 1 values
+r.setMaterials([{ albedo: [0.8, 0.8, 0.8], rough: 0.5, metal: 0 }]);
+r.setLights([{ shape: 1, pos: [0, 2, 2], normal: [0, -0.7, -0.7], tangent: [1, 0, 0],
+               a: 0.5, b: 0.5, area: 1, radiance: [500, 500, 500] }]);
+r.setCamera({ pos: [0, 1.6, 3], fwd: [0, 0, -1], up: [0, 1, 0],
+              focalMm: 50, sensorW: 36, sensorH: 24, fNumber: 2.8, focusDist: 3 });
+(function frame() { r.render(); requestAnimationFrame(frame); })();</code></pre>
+</section>
+
+<section class="doc" id="roadmap">
+  <h2>Roadmap</h2>
+  <p>Read from <a href="ROADMAP.md" style="color: var(--accent)">ROADMAP.md</a> in the repository, so it is
+    always the current one.</p>
+  <div id="roadmapBody"><p style="color: var(--dim)">Loading…</p></div>
+</section>
+
+<footer>Mirage WR · <a href="https://github.com/cyberhirsch/Mirage-WR">github.com/cyberhirsch/Mirage-WR</a></footer>
+
+<script>
+// The roadmap section, rendered from ROADMAP.md: headings and pipe tables, Status cells as badges.
+(async () => {
+  const out = document.getElementById('roadmapBody');
+  const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const inline = s => esc(s).replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  const cells = l => l.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
+  try {
+    const res = await fetch('ROADMAP.md', { cache: 'no-store' });
+    if (!res.ok) throw new Error(res.status);
+    const lines = (await res.text()).split(/\r?\n/);
+    let html = '';
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      if (l.startsWith('# ') || /^Status:/.test(l)) continue;
+      if (l.startsWith('## ')) { html += `<h3>${inline(l.slice(3))}</h3>`; continue; }
+      if (l.trim().startsWith('|') && lines[i + 1] && /^\s*\|[\s:-]+\|/.test(lines[i + 1])) {
+        const head = cells(l), si = head.findIndex(h => h.toLowerCase() === 'status');
+        html += '<table><thead><tr>' + head.map(h => `<th>${inline(h)}</th>`).join('') + '</tr></thead><tbody>';
+        i += 2;
+        for (; i < lines.length && lines[i].trim().startsWith('|'); i++) {
+          html += '<tr>' + cells(lines[i]).map((c, k) => k === si
+            ? `<td><span class="status ${c.toLowerCase()}">${esc(c)}</span></td>` : `<td>${inline(c)}</td>`).join('') + '</tr>';
+        }
+        i--;
+        html += '</tbody></table>';
+        continue;
+      }
+      if (l.trim()) html += `<p>${inline(l)}</p>`;
+    }
+    out.innerHTML = html;
+  } catch (e) {
+    out.innerHTML = '<p>The roadmap could not be loaded here; read <a href="ROADMAP.md" style="color: var(--accent)">ROADMAP.md</a>.</p>';
+  }
+})();
+</script>
+
+<script type="module">
+import { Mirage, webgpuAvailable, norm, cross } from './mirage.js';
+import { geoBuilder, sphere, cyclorama } from './procedural.js';
+
+// ---------------- geometry helpers ----------------
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const mul = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+
+// Quad a-b-c-d; the normal faces `toward` (a point the face should look at).
+function quad(gb, a, b, c, d, m, toward) {
+  let n = norm(cross(sub(b, a), sub(c, a)));
+  const ctr = mul(add(add(a, b), add(c, d)), 0.25);
+  if (toward && dot(n, sub(toward, ctr)) < 0) { n = mul(n, -1); [b, d] = [d, b]; }
+  gb.tri(a, b, c, n, n, n, [0, 0], [1, 0], [1, 1], m);
+  gb.tri(a, c, d, n, n, n, [0, 0], [1, 1], [0, 1], m);
+}
+
+// Box from its four top corners (any order around), down to y = 0; faces look outward.
+function blockFromTop(gb, top, m, s) {
+  const T = top.map(p => mul(p, s)), B = T.map(p => [p[0], 0, p[2]]);
+  const ctr = mul(T.reduce((a, p) => add(a, p), [0, 0, 0]), 0.25); ctr[1] /= 2;
+  const away = (p) => add(p, sub(p, ctr));
+  quad(gb, T[0], T[1], T[2], T[3], m, away(mul(add(T[0], T[2]), 0.5)));
+  for (let i = 0; i < 4; i++) {
+    const j = (i + 1) % 4, mid = mul(add(add(T[i], T[j]), add(B[i], B[j])), 0.25);
+    quad(gb, T[i], T[j], B[j], B[i], m, away(mid));
+  }
+}
+
+const rect = (pos, normal, tangent, a, b, radiance) =>
+  ({ shape: 1, pos, normal: norm(normal), tangent: norm(tangent), a, b, area: 4 * a * b, radiance });
+const ball = (pos, r, normal, radiance) =>
+  ({ shape: 0, pos, normal: norm(normal), tangent: [1, 0, 0], a: r, b: 0, area: 4 * Math.PI * r * r, radiance });
+// a tangent perpendicular to n
+const perp = n => norm(Math.abs(n[1]) < 0.9 ? cross(n, [0, 1, 0]) : cross(n, [1, 0, 0]));
+
+const cam = (pos, target, focalMm, extra = {}) =>
+  ({ pos, fwd: norm(sub(target, pos)), up: [0, 1, 0], focalMm, sensorW: 36, sensorH: 24, fNumber: 16,
+     focusDist: Math.hypot(...sub(target, pos)), dof: false, ...extra });
+
+// ---------------- scenes ----------------
+const SCENES = [
+  {
+    name: 'Cornell Box',
+    about: 'The original Cornell box (Cornell University Program of Computer Graphics), built from its published measurements in millimetres. Diffuse walls, two blocks, one area light in the ceiling.',
+    aspect: 1, ev: 0, bounces: 8,
+    build() {
+      const s = 0.001, gb = geoBuilder(), C = [278 * s, 274 * s, 279.6 * s];
+      const P = (x, y, z) => [x * s, y * s, z * s];
+      quad(gb, P(552.8, 0, 0), P(0, 0, 0), P(0, 0, 559.2), P(549.6, 0, 559.2), 0, C);                    // floor
+      quad(gb, P(556, 548.8, 0), P(556, 548.8, 559.2), P(0, 548.8, 559.2), P(0, 548.8, 0), 0, C);        // ceiling
+      quad(gb, P(549.6, 0, 559.2), P(0, 0, 559.2), P(0, 548.8, 559.2), P(556, 548.8, 559.2), 0, C);      // back
+      quad(gb, P(0, 0, 559.2), P(0, 0, 0), P(0, 548.8, 0), P(0, 548.8, 559.2), 2, C);                    // right wall, green
+      quad(gb, P(552.8, 0, 0), P(549.6, 0, 559.2), P(556, 548.8, 559.2), P(556, 548.8, 0), 1, C);        // left wall, red
+      blockFromTop(gb, [[130, 165, 65], [82, 165, 225], [240, 165, 272], [290, 165, 114]], 0, s);        // short block
+      blockFromTop(gb, [[423, 330, 247], [265, 330, 296], [314, 330, 456], [472, 330, 406]], 0, s);      // tall block
+      return {
+        geo: gb.build(),
+        mats: [
+          { albedo: [0.725, 0.71, 0.68], rough: 1 },
+          { albedo: [0.63, 0.065, 0.05], rough: 1 },
+          { albedo: [0.14, 0.45, 0.091], rough: 1 },
+        ],
+        lights: [rect(P(278, 548.3, 279.5), [0, -1, 0], [1, 0, 0], 65 * s, 52.5 * s, [17, 12, 4])],
+        env: [0, 0, 0],
+        camera: cam(P(278, 273, -800), P(278, 273, 0), 50),
+      };
+    },
+  },
+  {
+    name: 'Veach MIS',
+    about: 'After Eric Veach\'s multiple importance sampling test (1997): four glossy plates from sharp to rough reflect four spherical lights of equal power and very different size. Noise in any corner shows a weak sampling strategy.',
+    aspect: 16 / 9, ev: 0, bounces: 4,
+    build() {
+      const gb = geoBuilder(), eye = [0, 2, 15], lightRow = [0, 0.5, -1];
+      const rough = [0.03, 0.08, 0.18, 0.35];
+      for (let k = 0; k < 4; k++) {
+        const c = [0, -3.4 + 0.75 * k, 4.2 - 1.3 * k];
+        const n = norm(add(norm(sub(eye, c)), norm(sub(lightRow, c))));            // reflects the light row to the eye
+        const t = [1, 0, 0], u = norm(cross(n, t));
+        const hw = 3.6, hd = 0.45;
+        const A = add(add(c, mul(t, -hw)), mul(u, -hd)), B = add(add(c, mul(t, hw)), mul(u, -hd));
+        const Cc = add(add(c, mul(t, hw)), mul(u, hd)), D = add(add(c, mul(t, -hw)), mul(u, hd));
+        quad(gb, A, B, Cc, D, k + 1, add(c, n));
+      }
+      quad(gb, [-20, -4.5, -10], [20, -4.5, -10], [20, -4.5, 12], [-20, -4.5, 12], 0, [0, 0, 0]);    // floor
+      const radii = [0.03, 0.09, 0.27, 0.8], power = 2.0;
+      const lights = radii.map((r, i) => ball([-3 + 2 * i, 0.5, -1], r, [0, -0.25, 1],
+        [0.95, 0.85, 0.7].map(x => x * power / (r * r))));
+      return {
+        geo: gb.build(),
+        mats: [{ albedo: [0.12, 0.12, 0.12], rough: 1 },
+               ...rough.map(r => ({ albedo: [0.9, 0.9, 0.9], rough: r, metal: 1 }))],
+        lights, env: [0, 0, 0],
+        camera: cam(eye, [0, -1.2, 1.5], 32),
+      };
+    },
+  },
+  {
+    name: 'Material Grid',
+    about: 'Roughness from left (0.05) to right (1.0). Rows from front: white dielectric, red dielectric, gold metal. One softbox key light and a dim fill from the environment.',
+    aspect: 16 / 9, ev: 0, bounces: 6,
+    build() {
+      const gb = geoBuilder();
+      cyclorama(gb, 0, { w: 14, d: 12, h: 7, r: 2 });
+      const rows = [1, 2, 3], R = 0.4;
+      for (let row = 0; row < 3; row++) for (let i = 0; i < 5; i++)
+        sphere(gb, [-2.2 + 1.1 * i, R, 1.2 - 1.2 * row], R, 4 + row * 5 + i);
+      const mats = [{ albedo: [0.45, 0.45, 0.45], rough: 0.9 }, {}, {}, {}];
+      const kinds = [{ albedo: [0.85, 0.85, 0.85], metal: 0 }, { albedo: [0.7, 0.06, 0.05], metal: 0 },
+                     { albedo: [1.0, 0.78, 0.34], metal: 1 }];
+      for (const k of kinds) for (let i = 0; i < 5; i++) mats.push({ ...k, rough: [0.05, 0.25, 0.5, 0.75, 1][i] });
+      const kp = [-3, 4.5, 4], kn = norm(sub([0, 0.4, 0], kp));
+      return {
+        geo: gb.build(), mats,
+        lights: [rect(kp, kn, perp(kn), 1.2, 0.8, [14, 14, 13])],
+        env: [0.04, 0.045, 0.05],
+        camera: cam([0, 3.2, 7], [0, 0.3, 0], 38),
+      };
+    },
+  },
+  {
+    name: 'White Furnace',
+    about: 'An energy test: a white diffuse sphere and a white rough metal sphere under uniform light. A renderer that neither loses nor adds energy makes both spheres vanish into the background. Visible spheres show energy loss (darker) or gain (brighter).',
+    aspect: 16 / 9, ev: 0, bounces: 32,
+    build() {
+      const gb = geoBuilder();
+      sphere(gb, [-1.2, 0, 0], 1, 0, 64, 48);
+      sphere(gb, [1.2, 0, 0], 1, 1, 64, 48);
+      return {
+        geo: gb.build(),
+        mats: [{ albedo: [1, 1, 1], rough: 1, metal: 0 }, { albedo: [1, 1, 1], rough: 0.5, metal: 1 }],
+        lights: [], env: [0.5, 0.5, 0.5],
+        camera: cam([0, 0, 7], [0, 0, 0], 50),
+      };
+    },
+  },
+  {
+    name: 'Depth of Field',
+    about: 'A tabletop row of 6 cm spheres receding from the camera, f/1.4 on a 50 mm lens, focused on the white sphere. Bokeh and the blur gradient come from the thin-lens camera.',
+    aspect: 16 / 9, ev: 0, bounces: 6,
+    build() {
+      const k = 0.1, K = p => mul(p, k);            // tabletop scale: the same picture, ten times the blur
+      const gb = geoBuilder();
+      cyclorama(gb, 0, { w: 14 * k, d: 16 * k, h: 7 * k, r: 2 * k, seg: 12 });
+      const cols = [[0.8, 0.2, 0.15], [0.9, 0.6, 0.1], [0.85, 0.85, 0.85], [0.2, 0.5, 0.8], [0.3, 0.7, 0.35], [0.6, 0.3, 0.7], [0.9, 0.9, 0.9]];
+      const pts = cols.map((_, i) => K([-1.6 + 0.55 * i, 0.3, 3 - 1.35 * i]));
+      pts.forEach((p, i) => sphere(gb, p, 0.3 * k, i + 1));
+      const kp = K([3, 4, 4]), kn = norm(sub(K([0, 0.3, 0]), kp));
+      return {
+        geo: gb.build(),
+        mats: [{ albedo: [0.4, 0.4, 0.42], rough: 0.85 }, ...cols.map((c, i) => ({ albedo: c, rough: 0.35, metal: i === 6 ? 1 : 0 }))],
+        lights: [rect(kp, kn, perp(kn), 1.0 * k, 1.0 * k, [12, 12, 11])],
+        env: [0.03, 0.035, 0.045],
+        camera: cam(K([1.2, 0.55, 5.2]), pts[2], 50, { fNumber: 1.4, dof: true }),
+      };
+    },
+  },
+  {
+    name: 'Light Shapes',
+    about: 'Mirage WR\'s five photometric light shapes, left to right: sphere, rectangle, hexagon, ring and dish, mirrored in a glossy floor. Each emits from its front side only.',
+    aspect: 16 / 9, ev: 0, bounces: 4,
+    build() {
+      const gb = geoBuilder();
+      cyclorama(gb, 0, { w: 14, d: 10, h: 6, r: 1.5 });
+      const L = 8, n = [0, 0, 1], t = [1, 0, 0], y = 1.5, z = -1.5, warm = [L, L * 0.95, L * 0.88];
+      const at = i => [-3 + 1.5 * i, y, z];
+      const lights = [
+        ball(at(0), 0.35, n, warm),
+        rect(at(1), n, t, 0.35, 0.25, warm),
+        { shape: 2, pos: at(2), normal: n, tangent: t, a: 0.4, b: 0, edges: 6, area: 3 * 0.4 * 0.4 * Math.sin(Math.PI / 3), radiance: warm },
+        { shape: 3, pos: at(3), normal: n, tangent: t, a: 0.32, b: 0.07, area: Math.PI * ((0.39) ** 2 - (0.25) ** 2), radiance: warm },
+        { shape: 4, pos: at(4), normal: n, tangent: t, a: 0.4, b: 0.12, area: Math.PI * (0.4 ** 2 - 0.12 ** 2), radiance: warm },
+      ];
+      return {
+        geo: gb.build(),
+        mats: [{ albedo: [0.08, 0.08, 0.09], rough: 0.03 }],
+        lights, env: [0.01, 0.01, 0.012],
+        camera: cam([0, 1.4, 6], [0, 0.3, -1.5], 24),
+      };
+    },
+  },
+];
+
+// ---------------- app ----------------
+const canvas = document.getElementById('view'), statsEl = document.getElementById('stats');
+const $ = id => document.getElementById(id);
+const problem = await webgpuAvailable();
+if (problem) { fail(problem + ' Mirage WR needs a browser with WebGPU (Chrome or Edge 113+, Safari 26+).'); throw new Error(problem); }
+
+let r;
+try { r = await Mirage.create(canvas); } catch (e) { fail(String(e.message || e)); throw e; }
+
+let current = 0, t0 = performance.now(), aspect = 16 / 9;
+
+function fail(msg) { const e = $('error'); e.textContent = msg; e.style.display = 'flex'; }
+
+function fit() {
+  const box = canvas.parentElement.getBoundingClientRect();
+  const pad = 48, maxW = box.width - pad, maxH = box.height - pad;
+  let w = maxW, h = w / aspect;
+  if (h > maxH) { h = maxH; w = h * aspect; }
+  canvas.style.width = Math.max(64, w) + 'px'; canvas.style.height = Math.max(36, h) + 'px';
+  canvas.style.aspectRatio = String(aspect);
+  const k = Math.min(devicePixelRatio || 1, 2) * Number($('scale').value);
+  r.resize(Math.round(w * k), Math.round(h * k));
+  t0 = performance.now();
+}
+
+function load(i) {
+  current = i;
+  const S = SCENES[i], sc = S.build();
+  aspect = S.aspect;
+  document.querySelectorAll('.scenes button').forEach((b, j) => b.classList.toggle('on', j === i));
+  $('about').textContent = S.about;
+  $('ev').value = S.ev; $('bounces').value = S.bounces;
+  r.setStatic(sc.geo);
+  r.setMaterials(sc.mats);
+  r.setLights(sc.lights);
+  r.setEnvColor(sc.env);
+  r.setCamera(sc.camera);
+  applySettings();
+  fit();
+}
+
+function applySettings() {
+  const ev = Number($('ev').value), b = Number($('bounces').value);
+  $('evV').textContent = (ev >= 0 ? '+' : '') + ev.toFixed(1) + ' EV';
+  $('bouncesV').textContent = b;
+  r.post.exposure = Math.pow(2, ev);
+  r.post.denoise = $('denoise').checked;
+  r.post.skin = false;
+  if (r.maxBounces !== b) { r.maxBounces = b; r.reset(); }
+  const m = Number($('maxS').value);
+  if (r.maxSamples !== m) { r.maxSamples = m; if (r.samples > m) r.reset(); }
+}
+
+const list = $('scenes');
+SCENES.forEach((s, i) => { const b = document.createElement('button'); b.textContent = s.name; b.onclick = () => load(i); list.append(b); });
+$('ev').oninput = applySettings;                                  // exposure acts in the resolve: no restart
+$('denoise').onchange = applySettings;
+$('bounces').oninput = () => { applySettings(); t0 = performance.now(); };
+$('maxS').onchange = applySettings;
+$('scale').onchange = fit;
+addEventListener('resize', fit);
+$('save').onclick = async () => {
+  const img = await r.readPixels(), c = document.createElement('canvas');
+  c.width = img.width; c.height = img.height; c.getContext('2d').putImageData(img, 0, 0);
+  const a = document.createElement('a');
+  a.download = `mirage-wr-${SCENES[current].name.toLowerCase().replace(/\s+/g, '-')}-${r.samples}spp.png`;
+  a.href = c.toDataURL('image/png'); a.click();
+};
+
+let doneAt = 0;
+function frame() {
+  const before = r.samples;
+  r.render();
+  if (r.samples === 1 && before === 0) { t0 = performance.now(); doneAt = 0; }
+  if (r.converged && !doneAt) doneAt = performance.now();
+  const secs = ((doneAt || performance.now()) - t0) / 1000;
+  const gpu = r.adapterInfo?.description || r.adapterInfo?.vendor || 'WebGPU';
+  statsEl.textContent = `${r.samples} / ${r.maxSamples} spp · ${secs.toFixed(1)} s · ${r.W}×${r.H} · ${gpu}` + (r.lost ? ' · device lost' : '');
+  requestAnimationFrame(frame);
+}
+load(0);
+frame();
+</script>
+</body>
+</html>

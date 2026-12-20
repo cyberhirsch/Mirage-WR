@@ -32,6 +32,7 @@ Status: **Done**, **Open**, **Planned**, **Idea**.
 | glTF loader | Planned | Meshes, PBR materials, textures, lights (KHR_lights_punctual) |
 | Multiple importance sampling of lights and environment | Planned | Less noise on glossy surfaces |
 | Russian roulette and more bounces | Planned | Today 3 bounces |
+| Energy compensation for rough metal | Planned | The white furnace test shows a white rough metal sphere visibly darker than the background: single-scatter microfacets lose energy |
 | BVH build in a Web Worker | Planned | Keeps the page responsive while loading |
 | Compressed textures (BC, ASTC) | Idea | Smaller downloads and GPU memory |
 | Transmission (glass, water) | Idea | |
