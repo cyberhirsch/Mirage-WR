@@ -110,6 +110,7 @@
       <option value="oidn">OIDN (finished image)</option>
     </select></div>
   <div class="hint" id="denoiseHint"></div>
+  <div class="row"><span>Bloom (Unreal default)</span><input id="bloom" type="checkbox" checked></div>
   <button class="btn" id="save">Save PNG</button>
 </aside>
 <main>
@@ -145,6 +146,8 @@
       (textures stay sharp, it fades out as the image converges); SVGF, the same plus the previous view
       reprojected while the camera moves; and Intel Open Image Denoise on the finished image, loaded on first
       use.</li>
+    <li><strong>Bloom</strong>: Unreal Engine 5's default Gaussian bloom, reimplemented from the engine source: six
+      half-size stages, Unreal's sizes, tints and intensity, added before the tone curve.</li>
     <li><strong>Resolve</strong>: screen-space skin SSS, white balance, exposure, false colour and zebra;
       readback as sRGB pixels or HDR.</li>
   </ul>
@@ -487,6 +490,7 @@ function applySettings() {
   r.post.exposure = Math.pow(2, ev);
   const dn = $('denoiser').value;
   r.post.denoise = dn !== 'off';
+  r.post.bloom.intensity = $('bloom').checked ? 0.675 : 0;
   if (dn !== 'off' && r.post.denoiser !== dn) { r.post.denoiser = dn; r.oidnError = null; r.denoisedAt = -1; }
   $('denoiseHint').textContent = HINTS[dn];
   r.post.skin = !!SCENES[current].skin;
@@ -499,6 +503,7 @@ const list = $('scenes');
 SCENES.forEach((s, i) => { const b = document.createElement('button'); b.textContent = s.name; b.onclick = () => load(i); list.append(b); });
 $('ev').oninput = applySettings;                                  // exposure acts in the resolve: no restart
 $('denoiser').onchange = applySettings;
+$('bloom').onchange = applySettings;
 
 // drag the image to orbit around the focus point: every move restarts the image, which is where SVGF helps
 let drag = null;

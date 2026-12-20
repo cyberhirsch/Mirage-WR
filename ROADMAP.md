@@ -38,6 +38,10 @@ Status: **Done**, **Open**, **Planned**, **Idea**.
 | Own small neural denoiser | Idea | A light network trained on Mirage WR images, fast enough for the live view |
 | Energy compensation for rough metal | Planned | The white furnace test shows a white rough metal sphere visibly darker than the background: single-scatter microfacets lose energy |
 | BVH build in a Web Worker | Planned | Keeps the page responsive while loading |
+| Unreal bloom | Done | UE 5 default Gaussian bloom from the engine source; not yet compared against an Unreal render |
+| Unreal vignette and lens flares | Planned | On by default in UE (vignette 0.4); both touch bloom, so a pixel match needs them |
+| Depth-of-field-safe denoiser guides | Planned | Depth and normal guides come from one lens sample: in out-of-focus areas the filter stops at edges that are not in the image (blotchy bokeh, faint outlines) and SVGF loses history. Average them over all samples, as albedo already is |
+| Texture mip maps and ray-cone LOD | Planned | Textures are sampled at mip 0 only, so 2048–4096 px hair and lash coverage masks alias into grainy, sparse strands (LightStudio caps them at 1024 for now). Mip chain per texture-array layer on upload, LOD from a ray cone for primary hits; also fixes moire on card stripes and shimmer of 8192 normal maps at a distance |
 | Compressed textures (BC, ASTC) | Idea | Smaller downloads and GPU memory |
 | Transmission (glass, water) | Idea | |
 

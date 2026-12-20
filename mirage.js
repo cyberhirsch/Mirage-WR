@@ -2,6 +2,7 @@
 import { TRACE_WGSL } from './trace.wgsl.js';
 import { RESOLVE_WGSL, BLIT_WGSL } from './resolve.wgsl.js';
 import { DENOISE_WGSL } from './denoise.wgsl.js';
+import { BLOOM_WGSL } from './bloom.wgsl.js';
 import { buildBVH, refitBVH } from './bvh.js';
 
 export const MIRAGE_NAME = 'Mirage Web Renderer', MIRAGE_VERSION = '0.5';
@@ -84,13 +85,20 @@ export class Mirage {
     this.resolveMod = device.createShaderModule({ code: RESOLVE_WGSL });
     this.blitMod = device.createShaderModule({ code: BLIT_WGSL });
     this.denoiseMod = device.createShaderModule({ code: DENOISE_WGSL });
-    for (const [n, mod] of [['trace', this.traceMod], ['resolve', this.resolveMod], ['denoise', this.denoiseMod]]) {
+    this.bloomMod = device.createShaderModule({ code: BLOOM_WGSL });
+    for (const [n, mod] of [['trace', this.traceMod], ['resolve', this.resolveMod], ['denoise', this.denoiseMod], ['bloom', this.bloomMod]]) {
       const info = await mod.getCompilationInfo();
       const errs = info.messages.filter(x => x.type === 'error');
       if (errs.length) throw new Error(n + ' shader: ' + errs.map(e => `${e.lineNum}:${e.linePos} ${e.message}`).join('\n'));
     }
     this.tracePipe = device.createComputePipeline({ layout: 'auto', compute: { module: this.traceMod, entryPoint: 'main' } });
     this.resolvePipe = device.createComputePipeline({ layout: 'auto', compute: { module: this.resolveMod, entryPoint: 'main' } });
+    this.finishPipe = device.createComputePipeline({ layout: 'auto', compute: { module: this.resolveMod, entryPoint: 'finish' } });
+    this.downPipe = device.createComputePipeline({ layout: 'auto', compute: { module: this.bloomMod, entryPoint: 'down' } });
+    this.blurPipe = device.createComputePipeline({ layout: 'auto', compute: { module: this.bloomMod, entryPoint: 'blur' } });
+    // bloom: 6 downsamples + 6 x (horizontal + vertical blur), one small uniform each
+    this.bloomUBs = Array.from({ length: 18 }, () => device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
+    this.bloomNone = device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE });   // 'no coarser result yet'
     this.prepPipe = device.createComputePipeline({ layout: 'auto', compute: { module: this.denoiseMod, entryPoint: 'prep' } });
     this.atrousPipe = device.createComputePipeline({ layout: 'auto', compute: { module: this.denoiseMod, entryPoint: 'atrous' } });
     this.capturePipe = device.createComputePipeline({ layout: 'auto', compute: { module: this.denoiseMod, entryPoint: 'capture' } });
@@ -113,7 +121,7 @@ export class Mirage {
     });
     this.sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat' });
     this.frameBuf = device.createBuffer({ size: 256, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    this.postBuf = device.createBuffer({ size: 96, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.postBuf = device.createBuffer({ size: 112, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
 
     this.static = null; this.dynamic = null;
     this.matData = new Float32Array(16); this.lightData = new Float32Array(24); this.lightCount = 0;
@@ -124,7 +132,11 @@ export class Mirage {
     this.cam = null; this.frame = 0; this.samples = 0; this.maxSamples = 1024; this.spp = 1; this.maxBounces = 3;
     // denoiser: 'atrous' (spatial), 'svgf' (spatial + temporal reprojection), 'oidn' (Open Image Denoise on the
     // converged image, a-trous before that); denoise: false switches all of them off
-    this.post = { denoise: true, denoiser: 'atrous', skin: true, sssMm: [1.4, 0.6, 0.4], sssMix: [0.55, 0.35, 0.2], falseColour: false, zebra: 0, wb: [1, 1, 1], exposure: 1 };
+    this.post = { denoise: true, denoiser: 'atrous', skin: true, sssMm: [1.4, 0.6, 0.4], sssMix: [0.55, 0.35, 0.2], falseColour: false, zebra: 0, wb: [1, 1, 1], exposure: 1,
+      // Unreal Engine 5's default Gaussian bloom (bloom.wgsl.js); intensity 0 switches it off
+      bloom: { intensity: 0.675, sizeScale: 4, quality: 5,
+        sizes: [0.3, 1, 2, 10, 30, 64],                      // Bloom1..6 size, % of the view width
+        tints: [0.3465, 0.138, 0.1176, 0.066, 0.066, 0.061].map(t => [t, t, t]) } };
     this.renderScale = 1; this.clampIndirect = 0;
     this.ensureTextures();
     this.dirtyBind = true;
@@ -326,6 +338,15 @@ export class Mirage {
     this.W = w; this.H = h;
     this.canvas.width = w; this.canvas.height = h;
     for (const k of ['accumBuf', 'auxBuf', 'hdrBuf', 'denA', 'denB', 'prevAux', 'stateBuf', 'priorBuf']) { this[k]?.destroy(); this[k] = null; }
+    this.bloomBufs?.forEach(b => b.destroy());
+    // bloom chain: stage 0 half res, each next stage half of that, rounded up (UE: DivideAndRoundUp)
+    this.bloomDims = [];
+    for (let k = 0, bw = w, bh = h; k < 6; k++) { bw = Math.max(1, Math.ceil(bw / 2)); bh = Math.max(1, Math.ceil(bh / 2)); this.bloomDims.push([bw, bh]); }
+    const [b0w, b0h] = this.bloomDims[0], S = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC;
+    this.bloomChain = this.bloomDims.map(([bw, bh]) => this.device.createBuffer({ size: bw * bh * 16, usage: S }));
+    this.bloomTmp = this.device.createBuffer({ size: b0w * b0h * 16, usage: S });
+    this.bloomOut = [0, 1].map(() => this.device.createBuffer({ size: b0w * b0h * 16, usage: S }));
+    this.bloomBufs = [...this.bloomChain, this.bloomTmp, ...this.bloomOut];
     this.oidnAt = -1;
     this.outTex?.destroy();
     this.accumBuf = this.device.createBuffer({ size: w * h * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
@@ -388,6 +409,7 @@ export class Mirage {
       ],
     }));
     this.denoisedAt = -1;
+    this.bindBloom();
     this.blitBind = d.createBindGroup({
       layout: this.blitPipe.getBindGroupLayout(0), entries: [
         { binding: 0, resource: this.outTex.createView() },
@@ -415,14 +437,62 @@ export class Mirage {
     return true;
   }
 
+  // bloom passes: down0 (image -> stage 0), down 1..5, then per stage (coarsest first) blur H into tmp, blur V into
+  // out[i % 2] adding out[(i - 1) % 2]. Bind groups depend only on buffers; sizes and weights go in writeBloom().
+  bindBloom() {
+    const d = this.device, ch = this.bloomChain, B = b => ({ buffer: b });
+    const downBG = (i, src, dst) => d.createBindGroup({ layout: this.downPipe.getBindGroupLayout(0), entries: [
+      { binding: 0, resource: B(this.bloomUBs[i]) }, { binding: 1, resource: B(src) }, { binding: 2, resource: B(dst) }] });
+    const blurBG = (i, src, dst, add) => d.createBindGroup({ layout: this.blurPipe.getBindGroupLayout(0), entries: [
+      { binding: 0, resource: B(this.bloomUBs[i]) }, { binding: 1, resource: B(src) }, { binding: 2, resource: B(dst) },
+      { binding: 3, resource: B(add) }] });
+    this.bloomBGs = [downBG(0, this.hdrBuf, ch[0])];
+    for (let k = 1; k < 6; k++) this.bloomBGs.push(downBG(k, ch[k - 1], ch[k]));
+    for (let st = 0; st < 6; st++) {
+      const out = this.bloomOut[st % 2], prev = st ? this.bloomOut[(st - 1) % 2] : this.bloomNone;
+      this.bloomBGs.push(blurBG(6 + 2 * st, ch[5 - st], this.bloomTmp, this.bloomNone));
+      this.bloomBGs.push(blurBG(7 + 2 * st, this.bloomTmp, out, prev));
+    }
+    this.finishBinds = [0, 1].map(i => d.createBindGroup({ layout: this.finishPipe.getBindGroupLayout(0), entries: [
+      { binding: 0, resource: B(this.postBuf) }, { binding: 3, resource: this.outTex.createView() },
+      { binding: 4, resource: B(this.hdrBuf) }, { binding: 6, resource: B(this.bloomOut[i]) }] }));
+  }
+
+  // stages used (UE r.BloomQuality 1..5 -> 3, 3, 4, 5, 6) and the per-pass uniforms; returns the passes to dispatch
+  writeBloom() {
+    const b = this.post.bloom, dims = this.bloomDims, q = Math.min(5, Math.max(1, b.quality ?? 5));
+    const count = [0, 3, 3, 4, 5, 6][q], passes = [], dev = this.device;
+    const ub = (i, src, dst, mode, hasAdd, k = [0, 0], tint = [0, 0, 0], add = [0, 0]) => {
+      const a = new ArrayBuffer(64), u = new Uint32Array(a), f = new Float32Array(a);
+      u.set([src[0], src[1], mode, hasAdd, dst[0], dst[1], add[0], add[1]], 0); f.set([k[0], k[1], 0, 0, ...tint, 0], 8);
+      dev.queue.writeBuffer(this.bloomUBs[i], 0, a);
+    };
+    ub(0, [this.W, this.H], dims[0], 0, 0); passes.push({ i: 0, pipe: this.downPipe, size: dims[0] });
+    for (let k = 1; k < 6; k++) { ub(k, dims[k - 1], dims[k], 1, 0); passes.push({ i: k, pipe: this.downPipe, size: dims[k] }); }
+    const scale = (b.intensity ?? 0.675) / 6;
+    for (let st = 0; st < count; st++) {
+      const s = 5 - st, dim = dims[s], size = b.sizes[5 - st];      // Bloom6 on the coarsest stage
+      const R = dim[0] * size * (b.sizeScale ?? 4) * 0.01 * 0.5;
+      const Rc = Math.min(31, Math.max(1e-5, R)), N = Math.min(31, Math.ceil(Rc));
+      const tint = b.tints[5 - st].map(t => t * scale), add = st ? dims[s + 1] : [0, 0];
+      ub(6 + 2 * st, dim, dim, 2, 0, [Rc, N]);
+      ub(7 + 2 * st, dim, dim, 3, st ? 1 : 0, [Rc, N], tint, add);
+      passes.push({ i: 6 + 2 * st, pipe: this.blurPipe, size: dim }, { i: 7 + 2 * st, pipe: this.blurPipe, size: dim });
+    }
+    this.bloomResult = { buf: (count - 1) % 2, dim: dims[6 - count] };
+    return passes;
+  }
+
   writePost() {
-    const p = this.post, b = new ArrayBuffer(96), u = new Uint32Array(b), v = new Float32Array(b);
+    const p = this.post, b = new ArrayBuffer(112), u = new Uint32Array(b), v = new Float32Array(b);
     const dn = !p.denoise ? 0 : (p.denoiser === 'oidn' && this.oidnAt === this.samples ? 2 : 1);
     u.set([this.W, this.H, dn, p.skin ? 1 : 0], 0);
     v.set([...p.wb, p.exposure, p.falseColour ? 1 : 0, p.zebra || 0, 0, performance.now() / 1000], 4);
     // skin scatter widths (mm) and the camera's pixels per mm at 1 m (focal length in px / 1000)
     const c = this.cam, pxPerMm1m = c ? c.focalMm / c.sensorW * this.W / 1000 : 0;
     v.set([...(p.sssMm || [1.4, 0.6, 0.4]), pxPerMm1m, ...(p.sssMix || [0.55, 0.35, 0.2]), 0], 12);
+    const br = this.bloomOn ? this.bloomResult.dim : [1, 1];
+    v.set([br[0], br[1], this.bloomOn ? 1 : 0, 0], 20);   // Post.bloom: the 6th vec4
     this.device.queue.writeBuffer(this.postBuf, 0, b);
   }
 
@@ -524,8 +594,18 @@ export class Mirage {
       q.end();
       this.denoisedAt = this.samples;
     }
+    this.bloomOn = (this.post.bloom?.intensity ?? 0) > 0;
+    const bloomPasses = this.bloomOn ? this.writeBloom() : null;
     this.writePost();
-    const r = enc.beginComputePass(); r.setPipeline(this.resolvePipe); r.setBindGroup(0, this.resolveBind); r.dispatchWorkgroups(gx, gy); r.end();
+    const r = enc.beginComputePass(); r.setPipeline(this.resolvePipe); r.setBindGroup(0, this.resolveBind); r.dispatchWorkgroups(gx, gy);
+    if (bloomPasses) {
+      for (const bp of bloomPasses) {
+        r.setPipeline(bp.pipe); r.setBindGroup(0, this.bloomBGs[bp.i]);
+        r.dispatchWorkgroups(Math.ceil(bp.size[0] / 8), Math.ceil(bp.size[1] / 8));
+      }
+      r.setPipeline(this.finishPipe); r.setBindGroup(0, this.finishBinds[this.bloomResult.buf]); r.dispatchWorkgroups(gx, gy);
+    }
+    r.end();
     const view = this.ctx.getCurrentTexture().createView();
     const bp = enc.beginRenderPass({ colorAttachments: [{ view, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }] });
     bp.setPipeline(this.blitPipe); bp.setBindGroup(0, this.blitBind); bp.draw(3); bp.end();

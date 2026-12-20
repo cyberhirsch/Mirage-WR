@@ -7,12 +7,14 @@ struct Post {
   view: vec4f,        // x = false colour (0/1), y = zebra threshold (0 off), z = unused, w = time
   sss: vec4f,         // rgb = width of the wide scattering lobe per channel in mm (Gaussian sigma), w = pixels per mm at 1 m
   sssMix: vec4f,      // rgb = share of light in that wide lobe (the rest stays sharp)
+  bloom: vec4f,       // x, y = size of the bloom result (half res), z = bloom on (1: main writes hdr only, final tone maps)
 };
 @group(0) @binding(0) var<uniform> P: Post;
 @group(0) @binding(1) var<storage, read> accum: array<vec4f>;
 @group(0) @binding(2) var<storage, read> aux: array<vec4f>;
 @group(0) @binding(3) var outTex: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(4) var<storage, read_write> hdr: array<vec4f>;   // linear, exposed, before tonemap (for meter/histogram/export)
+@group(0) @binding(6) var<storage, read> bloomTex: array<vec4f>;   // bloom.wgsl.js result, half res
 @group(0) @binding(5) var<storage, read> den: array<vec4f>;         // denoised irradiance (size.z = 1) or radiance (2)
 
 fn rad(x: i32, y: i32) -> vec3f {
@@ -88,6 +90,31 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 
   let e = c * P.wb.rgb * P.wb.w;
   hdr[pix] = vec4f(e, 1.0);
+  if (P.bloom.z > 0.5) { return; }   // bloom on: the final pass tone maps
+  display(x, y, e);
+}
+
+fn bloomAt(u: f32, v: f32) -> vec3f {   // bilinear, edges clamped (UE: bloom UV clamped to its bilinear bounds)
+  let W = i32(P.bloom.x); let H = i32(P.bloom.y);
+  let uc = clamp(u, 0.0, f32(W - 1)); let vc = clamp(v, 0.0, f32(H - 1));
+  let x0 = i32(floor(uc)); let y0 = i32(floor(vc)); let fx = uc - floor(uc); let fy = vc - floor(vc);
+  let x1 = min(x0 + 1, W - 1); let y1 = min(y0 + 1, H - 1);
+  let a = mix(bloomTex[u32(y0 * W + x0)].rgb, bloomTex[u32(y0 * W + x1)].rgb, fx);
+  let b = mix(bloomTex[u32(y1 * W + x0)].rgb, bloomTex[u32(y1 * W + x1)].rgb, fx);
+  return mix(a, b, fy);
+}
+
+// bloom on: image + bloom (both linear, exposed), then the tone curve, as UE's tonemapper does
+@compute @workgroup_size(8, 8)
+fn finish(@builtin(global_invocation_id) gid: vec3u) {
+  let W = P.size.x; let H = P.size.y;
+  if (gid.x >= W || gid.y >= H) { return; }
+  let u = (f32(gid.x) + 0.5) * P.bloom.x / f32(W) - 0.5;
+  let v = (f32(gid.y) + 0.5) * P.bloom.y / f32(H) - 0.5;
+  display(i32(gid.x), i32(gid.y), hdr[gid.y * W + gid.x].rgb + bloomAt(u, v));
+}
+
+fn display(x: i32, y: i32, e: vec3f) {
   var outc = pow(aces(e), vec3f(1.0 / 2.2));
   let lum = dot(e, vec3f(0.2126, 0.7152, 0.0722));
   if (P.view.x > 0.5) { outc = falseColour(lum); }

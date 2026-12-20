@@ -29,6 +29,13 @@ checked against Unreal within 1/3 stop.
   - `'oidn'`: Intel Open Image Denoise (via [oidn-webgpu](https://github.com/pissang/oidn-webgpu)) on the
     converged image, à-trous before that. Library and weights (about 4 MB) load from a CDN on first use;
     `oidnModuleUrl` and `oidnWeightsUrl` point elsewhere. About 0.3 s at 1557×876 on an RTX 3090.
+- **Bloom** (`post.bloom`, on by default; `intensity: 0` turns it off): Unreal Engine 5's default Gaussian
+  bloom, reimplemented from the 5.8 source (`bloom.wgsl.js`). Half-res 2x2 box, five 4x4-box downsamples,
+  a separable Gaussian `exp(-16.7 (i/R)^2)` per stage with R = stage width x size% x 4 x 0.005 (at most 31),
+  black outside the image, tint x 0.675 / 6, each stage added to the bilinear upsample of the coarser one,
+  added to the image before the tone curve. Defaults: sizes 0.3 / 1 / 2 / 10 / 30 / 64 %, tints 0.3465 /
+  0.138 / 0.1176 / 0.066 / 0.066 / 0.061, `quality` 5 (UE `r.BloomQuality`). Not included: Unreal's vignette
+  (0.4 by default) and lens flares, which also touch bloom there. `readHDR()` returns the image before bloom.
 - **Resolve**: screen-space skin SSS sized in millimetres on the skin (`post.sssMm` widths, `post.sssMix`
   shares; sharp plus one wide Gaussian per channel, after d'Eon and Luebke's skin fit), white balance, exposure, false colour, zebra; readback as sRGB pixels
   or HDR.
@@ -41,6 +48,7 @@ checked against Unreal within 1/3 stop.
 | `trace.wgsl.js` | WGSL path tracer |
 | `denoise.wgsl.js` | Denoisers: reprojection, demodulation and variance, five à-trous passes, OIDN input |
 | `index.html` | Demo page: seven sample scenes, denoiser choice, about and roadmap |
+| `bloom.wgsl.js` | Bloom: Unreal's downsample chain and Gaussian stages |
 | `resolve.wgsl.js` | Resolve (SSS, white balance, exposure, false colour) and blit |
 | `bvh.js` | BVH build and refit |
 | `procedural.js` | Helpers: geometry builder, sphere, cyclorama |
