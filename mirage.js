@@ -1,0 +1,430 @@
+// Mirage Web Renderer 0.5 — host side. Raw WebGPU: owns the device, buffers and the three passes (trace, resolve, blit).
+import { TRACE_WGSL } from './trace.wgsl.js';
+import { RESOLVE_WGSL, BLIT_WGSL } from './resolve.wgsl.js';
+import { buildBVH, refitBVH } from './bvh.js';
+
+export const MIRAGE_NAME = 'Mirage Web Renderer', MIRAGE_VERSION = '0.5';
+const NONE = 0xffffffff;
+
+export async function webgpuAvailable() {
+  if (!navigator.gpu) return 'This browser has no WebGPU.';
+  const a = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+  return a ? null : 'WebGPU is present but no GPU adapter was found.';
+}
+
+// Reorder per-triangle arrays into BVH leaf order and pack for the GPU.
+function pack(geo, order, triOffset) {
+  const n = order.length;
+  const pos4 = new Float32Array(n * 12), nrm4 = new Float32Array(n * 12), mat = new Uint32Array(n);
+  const pu = new Uint32Array(pos4.buffer), nu = new Uint32Array(nrm4.buffer);
+  for (let s = 0; s < n; s++) {
+    const t = order[s];
+    for (let v = 0; v < 3; v++) {
+      const i9 = t * 9 + v * 3, i6 = t * 6 + v * 2, o = (s * 3 + v) * 4;
+      pos4[o] = geo.pos[i9]; pos4[o + 1] = geo.pos[i9 + 1]; pos4[o + 2] = geo.pos[i9 + 2]; pu[o + 3] = geo.mat[t];
+      nrm4[o] = geo.nrm[i9]; nrm4[o + 1] = geo.nrm[i9 + 1]; nrm4[o + 2] = geo.nrm[i9 + 2];
+      nu[o + 3] = geo.uv ? (toHalf(geo.uv[i6]) | (toHalf(geo.uv[i6 + 1]) << 16)) >>> 0 : 0;
+    }
+    mat[s] = geo.mat[t];
+  }
+  return { pos4, nrm4, mat };
+}
+
+const f32 = new Float32Array(1), u32 = new Uint32Array(f32.buffer);
+export function toHalf(v) {
+  f32[0] = v; const x = u32[0];
+  const sign = (x >> 16) & 0x8000; let e = ((x >> 23) & 0xff) - 127 + 15; let m = x & 0x7fffff;
+  if (e <= 0) { if (e < -10) return sign; m |= 0x800000; const sh = 14 - e; return sign | ((m >> sh) + ((m >> (sh - 1)) & 1)); }
+  if (e >= 31) return sign | 0x7c00;
+  let h = sign | (e << 10) | (m >> 13); if (m & 0x1000) h++; return h;
+}
+
+function offsetNodes(nodes, nodeOffset, triOffset, reuse) {
+  const out = reuse && reuse.length === nodes.length ? (reuse.set(nodes), reuse) : nodes.slice(), u = new Uint32Array(out.buffer, out.byteOffset, out.length);
+  for (let i = 0; i < out.length; i += 8) {
+    if (u[i + 7] > 0) u[i + 3] += triOffset; else u[i + 3] += nodeOffset;
+  }
+  return out;
+}
+
+// material layer ids from here up address the high-res texture array (must match HI_LAYER in trace.wgsl.js)
+export const HI_LAYER = 65536;
+
+export class Mirage {
+  static async create(canvas, { texSize = 1024, hiTexSize = 2048 } = {}) {
+    const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+    if (!adapter) throw new Error('No WebGPU adapter');
+    const lim = adapter.limits;
+    const device = await adapter.requestDevice({
+      requiredLimits: {
+        maxStorageBufferBindingSize: lim.maxStorageBufferBindingSize,
+        maxBufferSize: lim.maxBufferSize,
+        maxTextureArrayLayers: lim.maxTextureArrayLayers,
+      },
+    });
+    const m = new Mirage(); m.hiTexSize = Math.min(hiTexSize, device.limits.maxTextureDimension2D); await m.init(device, canvas, texSize); m.adapterInfo = adapter.info || {}; return m;
+  }
+
+  async init(device, canvas, texSize) {
+    this.device = device; this.canvas = canvas; this.texSize = texSize;
+    this.ctx = canvas.getContext('webgpu');
+    this.format = navigator.gpu.getPreferredCanvasFormat();
+    this.ctx.configure({ device, format: this.format, alphaMode: 'opaque' });
+    device.lost.then(i => { this.lost = i.message; console.error('WebGPU device lost', i); });
+
+    this.traceMod = device.createShaderModule({ code: TRACE_WGSL });
+    this.resolveMod = device.createShaderModule({ code: RESOLVE_WGSL });
+    this.blitMod = device.createShaderModule({ code: BLIT_WGSL });
+    for (const [n, mod] of [['trace', this.traceMod], ['resolve', this.resolveMod]]) {
+      const info = await mod.getCompilationInfo();
+      const errs = info.messages.filter(x => x.type === 'error');
+      if (errs.length) throw new Error(n + ' shader: ' + errs.map(e => `${e.lineNum}:${e.linePos} ${e.message}`).join('\n'));
+    }
+    this.tracePipe = device.createComputePipeline({ layout: 'auto', compute: { module: this.traceMod, entryPoint: 'main' } });
+    this.resolvePipe = device.createComputePipeline({ layout: 'auto', compute: { module: this.resolveMod, entryPoint: 'main' } });
+    this.blitPipe = device.createRenderPipeline({
+      layout: 'auto', vertex: { module: this.blitMod, entryPoint: 'vs' },
+      fragment: { module: this.blitMod, entryPoint: 'fs', targets: [{ format: this.format }] },
+      primitive: { topology: 'triangle-list' },
+    });
+    this.sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat' });
+    this.frameBuf = device.createBuffer({ size: 256, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.postBuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+
+    this.static = null; this.dynamic = null;
+    this.matData = new Float32Array(16); this.lightData = new Float32Array(24); this.lightCount = 0;
+    this.layers = []; this.texArray = null; this.hiLayers = []; this.hiArray = null; this.hiTexSize ||= 2048;
+    this.env = { enabled: false, color: [0, 0, 0], rotation: 0, scale: 1, w: 1, h: 1 };
+    this.envTex = device.createTexture({ size: [1, 1], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    this.envCdf = this.buffer(new Float32Array([1, 1, 1, 1]), GPUBufferUsage.STORAGE);
+    this.cam = null; this.frame = 0; this.samples = 0; this.maxSamples = 1024; this.spp = 1; this.maxBounces = 3;
+    this.post = { denoise: true, skin: true, sssRadius: 6, falseColour: false, zebra: 0, wb: [1, 1, 1], exposure: 1 };
+    this.renderScale = 1; this.clampIndirect = 0;
+    this.ensureTextures();
+    this.dirtyBind = true;
+  }
+
+  buffer(data, usage, size) {
+    const b = this.device.createBuffer({ size: Math.max(16, size || data.byteLength), usage: usage | GPUBufferUsage.COPY_DST });
+    if (data) this.device.queue.writeBuffer(b, 0, data);
+    return b;
+  }
+
+  // ---------------- geometry ----------------
+  // geo: { pos: Float32Array(9/tri), nrm: Float32Array(9/tri), uv: Float32Array(6/tri)?, mat: Uint32Array(1/tri) }
+  setStatic(geo) {
+    if (!geo || !geo.mat.length) { this.static = null; this.rebuildGeometry(); return; }
+    const n = geo.mat.length;
+    const b = buildBVH(geo.pos, n);
+    this.static = { n, bvh: b, ...pack(geo, b.order) };
+    this.rebuildGeometry();
+  }
+
+  setDynamic(geo) {
+    if (!geo || !geo.mat.length) { this.dynamic = null; this.rebuildGeometry(); return; }   // an empty BVH would hang traversal
+    const n = geo.mat.length;
+    const b = buildBVH(geo.pos, n);
+    this.dynamic = { n, bvh: b, ...pack(geo, b.order) };
+    this.rebuildGeometry();
+  }
+
+  // new positions/normals for the dynamic set, same triangle list as setDynamic (source order)
+  updateDynamic(pos, nrm) {
+    const d = this.dynamic; if (!d || pos.length !== d.n * 9) return;
+    const order = d.bvh.order, P = d.pos4, Nn = d.nrm4;
+    // copy in BVH order and find the range of triangles that moved: live face tracking only moves the head,
+    // whose triangles sit together in BVH order, so only that range is uploaded
+    let lo = d.n, hi = -1;
+    for (let s = 0; s < d.n; s++) {
+      const t = order[s]; let ch = false;
+      for (let v = 0; v < 3; v++) {
+        const i9 = t * 9 + v * 3, o = (s * 3 + v) * 4;
+        if (P[o] !== pos[i9] || P[o + 1] !== pos[i9 + 1] || P[o + 2] !== pos[i9 + 2] || Nn[o] !== nrm[i9] || Nn[o + 1] !== nrm[i9 + 1] || Nn[o + 2] !== nrm[i9 + 2]) {
+          P[o] = pos[i9]; P[o + 1] = pos[i9 + 1]; P[o + 2] = pos[i9 + 2]; Nn[o] = nrm[i9]; Nn[o + 1] = nrm[i9 + 1]; Nn[o + 2] = nrm[i9 + 2]; ch = true;
+        }
+      }
+      if (ch) { if (s < lo) lo = s; hi = s; }
+    }
+    if (hi < 0) return;
+    refitBVH(d.bvh.nodes, d.bvh.nodeCount, P);
+    const S = this.static ? this.static.n : 0, SN = this.static ? this.static.bvh.nodeCount : 0;
+    const q = this.device.queue;
+    q.writeBuffer(this.posBuf, (S + lo) * 48, P, lo * 12, (hi - lo + 1) * 12);
+    q.writeBuffer(this.nrmBuf, (S + lo) * 48, Nn, lo * 12, (hi - lo + 1) * 12);
+    d.nodesOut = offsetNodes(d.bvh.nodes, SN, S, d.nodesOut);
+    q.writeBuffer(this.nodeBuf, SN * 32, d.nodesOut);
+    this.fade();
+  }
+
+  rebuildGeometry() {
+    const S = this.static, D = this.dynamic;
+    const nS = S ? S.n : 0, nD = D ? D.n : 0, nT = Math.max(1, nS + nD);
+    const SN = S ? S.bvh.nodeCount : 0, DN = D ? D.bvh.nodeCount : 0;
+    const pos = new Float32Array(nT * 12), nrm = new Float32Array(nT * 12), mat = new Uint32Array(nT);
+    const nodes = new Float32Array(Math.max(1, SN + DN) * 8);
+    if (S) { pos.set(S.pos4); nrm.set(S.nrm4); mat.set(S.mat); nodes.set(S.bvh.nodes); }
+    if (D) { pos.set(D.pos4, nS * 12); nrm.set(D.nrm4, nS * 12); mat.set(D.mat, nS); nodes.set(offsetNodes(D.bvh.nodes, SN, nS), SN * 8); }
+    for (const k of ['posBuf', 'nrmBuf', 'nodeBuf']) this[k]?.destroy();
+    const U = GPUBufferUsage.STORAGE;
+    this.posBuf = this.buffer(pos, U); this.nrmBuf = this.buffer(nrm, U); this.nodeBuf = this.buffer(nodes, U);
+    this.roots = [S ? 0 : NONE, D ? SN : NONE];
+    this.triCount = nS + nD;
+    this.dirtyBind = true; this.reset();
+  }
+
+  // ---------------- materials and textures ----------------
+  // mats: [{ albedo:[r,g,b], map: layer|-1, rough, metal, type, normalMap, emission:[r,g,b], roughMap, f0, sss }]
+  setMaterials(mats) {
+    const a = new Float32Array(Math.max(1, mats.length) * 16);
+    mats.forEach((m, i) => {
+      const o = i * 16, al = m.albedo || [0.8, 0.8, 0.8], em = m.emission || [0, 0, 0];
+      a.set([al[0], al[1], al[2], m.map ?? -1, m.rough ?? 0.5, m.metal ?? 0, m.type ?? 0, m.normalMap ?? -1,
+        em[0], em[1], em[2], m.roughMap ?? -1, m.f0 ?? 0.04, m.sss ?? 0, 0, 0], o);
+    });
+    this.matData = a;
+    this.matsBuf?.destroy(); this.matsBuf = this.buffer(a, GPUBufferUsage.STORAGE);
+    this.dirtyBind = true; this.reset();
+  }
+
+  // add an image (ImageBitmap, canvas, ImageData, <img>) as a texture layer; returns the layer id for a material.
+  // WebGPU has no bindless textures, so layers live in texture arrays, and every layer of an array has one size.
+  // Two arrays: images up to texSize go to the base array; larger ones (skin, coverage masks) to the high-res
+  // array at hiTexSize, with ids from HI_LAYER up. Images are resampled to the array size without premultiplying
+  // alpha: baked MetaHuman textures keep masks in alpha, and a 2D canvas would zero the colour under alpha 0
+  addTexture(img) {
+    const w = Math.max(img.width || img.naturalWidth || 0, img.height || img.naturalHeight || 0);
+    const hi = w > this.texSize && this.hiTexSize > this.texSize;
+    const list = hi ? this.hiLayers : this.layers, S = hi ? this.hiTexSize : this.texSize, i = list.length;
+    list.push(null);
+    this.pending = (this.pending || 0) + 1;
+    const done = createImageBitmap(img, { resizeWidth: S, resizeHeight: S, resizeQuality: 'high', premultiplyAlpha: 'none', colorSpaceConversion: 'none' })
+      .then(b => { if (list[i] !== null) return; list[i] = b; if (hi) this.hiDirty = true; else this.texDirty = true; this.reset(); })
+      .catch(e => console.warn('texture', e))
+      .finally(() => { this.pending--; });
+    (this.loads || (this.loads = [])).push(done);
+    return hi ? HI_LAYER + i : i;
+  }
+  async texturesReady() { await Promise.all(this.loads || []); }
+  clearTextures() { this.layers.length = 0; this.hiLayers.length = 0; this.texDirty = this.hiDirty = true; }
+  // GPU memory of the texture arrays in bytes (RGBA8, no mips)
+  textureBytes() { return 4 * (this.texSize ** 2 * Math.max(1, this.layers.length) + this.hiTexSize ** 2 * Math.max(1, this.hiLayers.length)); }
+
+  makeArray(old, layers, S) {
+    old?.destroy();
+    const t = this.device.createTexture({
+      size: [S, S, Math.max(1, layers.length)], format: 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    layers.forEach((img, i) => { if (img) this.device.queue.copyExternalImageToTexture({ source: img }, { texture: t, origin: [0, 0, i] }, [S, S]); });
+    this.dirtyBind = true;
+    return t;
+  }
+
+  ensureTextures() {
+    const n = Math.max(1, this.layers.length), nh = Math.max(1, this.hiLayers.length);
+    if (!this.texArray || this.texArray.depthOrArrayLayers !== n || this.texDirty) { this.texArray = this.makeArray(this.texArray, this.layers, this.texSize); this.texDirty = false; }
+    // an empty high-res array is a 1 px placeholder
+    const hs = this.hiLayers.length ? this.hiTexSize : 1;
+    if (!this.hiArray || this.hiArray.depthOrArrayLayers !== nh || this.hiArray.width !== hs || this.hiDirty) { this.hiArray = this.makeArray(this.hiArray, this.hiLayers, hs); this.hiDirty = false; }
+  }
+
+  // ---------------- lights ----------------
+  // lights: [{ shape, pos, normal, tangent, a, b, edges, radiance:[r,g,b], barnCos, coneOuter, coneInner, enabled, area, visible }]
+  setLights(lights) {
+    const a = new Float32Array(Math.max(1, lights.length) * 24);
+    lights.forEach((l, i) => {
+      const o = i * 24;
+      a.set([...l.pos, l.shape, ...l.normal, l.a, ...l.tangent, l.b, ...l.radiance, l.edges || 0,
+        l.barnCos ?? -1, l.coneOuter ?? -2, l.coneInner ?? -2, l.enabled === false ? 0 : 1,
+        l.area, l.visible === false ? 0 : 1, 0, 0], o);
+    });
+    this.lightCount = lights.length;
+    const changed = !this.lightData || this.lightData.length !== a.length || a.some((v, i) => v !== this.lightData[i]);
+    if (!changed) return;
+    if (!this.lightBuf || this.lightBuf.size < a.byteLength) { this.lightBuf?.destroy(); this.lightBuf = this.buffer(a, GPUBufferUsage.STORAGE, a.byteLength * 2); this.dirtyBind = true; }
+    else this.device.queue.writeBuffer(this.lightBuf, 0, a);
+    this.lightData = a; this.reset();
+  }
+
+  // ---------------- environment ----------------
+  setEnvColor(rgb) { this.env.color = rgb; this.reset(); }
+  // data: Float32Array RGBA, w x h, equirect
+  setEnvMap(data, w, h) {
+    if (!data) { this.env.enabled = false; this.reset(); return; }
+    this.envTex.destroy();
+    this.envTex = this.device.createTexture({ size: [w, h], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    const h16 = new Uint16Array(w * h * 4);
+    for (let i = 0; i < h16.length; i++) h16[i] = toHalf(Math.min(data[i], 65000));
+    this.device.queue.writeTexture({ texture: this.envTex }, h16, { bytesPerRow: w * 8 }, [w, h]);
+    // CDFs: marginal over rows (weighted by sin theta), conditional per row
+    const cdf = new Float32Array(h + w * h);
+    let total = 0;
+    const rowSum = new Float32Array(h);
+    for (let y = 0; y < h; y++) {
+      const st = Math.sin((y + 0.5) / h * Math.PI);
+      let acc = 0;
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4;
+        acc += (0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]) * st + 1e-8;
+        cdf[h + y * w + x] = acc;
+      }
+      for (let x = 0; x < w; x++) cdf[h + y * w + x] /= acc;
+      rowSum[y] = acc; total += acc;
+    }
+    let acc = 0;
+    for (let y = 0; y < h; y++) { acc += rowSum[y]; cdf[y] = acc / total; }
+    this.envCdf.destroy(); this.envCdf = this.buffer(cdf, GPUBufferUsage.STORAGE);
+    // sampling uses a filterable lookup; rgba32float is not filterable everywhere, so the sampler stays linear only if allowed
+    this.env.enabled = true; this.env.w = w; this.env.h = h; this.dirtyBind = true; this.reset();
+  }
+  setEnvParams({ rotation, scale }) { if (rotation != null) this.env.rotation = rotation; if (scale != null) this.env.scale = scale; this.reset(); }
+
+  // ---------------- camera ----------------
+  // { pos:[x,y,z], fwd, up, focalMm, sensorW, sensorH, fNumber, focusDist }
+  setCamera(c) {
+    const key = JSON.stringify(c);
+    if (key === this.camKey) return;
+    this.camKey = key; this.cam = c; this.reset();
+  }
+
+  reset() { this.samples = 0; this.fadeNext = 0; }
+  // moving geometry: keep `keep` of the accumulated history (exponential moving average) instead of a full restart
+  fade(keep = this.temporalKeep ?? 0.75) {
+    if (!keep || this.samples === 0) { this.reset(); return; }
+    this.fadeNext = keep; this.samples = Math.max(1, Math.floor(this.samples * keep));
+  }
+
+  resize(w, h) {
+    w = Math.max(8, Math.round(w)); h = Math.max(8, Math.round(h));
+    if (this.W === w && this.H === h) return;
+    this.W = w; this.H = h;
+    this.canvas.width = w; this.canvas.height = h;
+    for (const k of ['accumBuf', 'auxBuf', 'hdrBuf']) this[k]?.destroy();
+    this.outTex?.destroy();
+    this.accumBuf = this.device.createBuffer({ size: w * h * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    this.auxBuf = this.device.createBuffer({ size: w * h * 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    this.hdrBuf = this.device.createBuffer({ size: w * h * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    this.outTex = this.device.createTexture({ size: [w, h], format: 'rgba16float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC });
+    this.dirtyBind = true; this.reset();
+  }
+
+  bind() {
+    this.ensureTextures();
+    if (!this.dirtyBind) return;
+    if (!this.matsBuf) this.setMaterials([{}]);
+    if (!this.lightBuf) { this.lightBuf = this.buffer(new Float32Array(24), GPUBufferUsage.STORAGE); }
+    if (!this.posBuf) this.rebuildGeometry();
+    const d = this.device;
+    this.traceBind = d.createBindGroup({
+      layout: this.tracePipe.getBindGroupLayout(0), entries: [
+        { binding: 0, resource: { buffer: this.frameBuf } }, { binding: 1, resource: { buffer: this.nodeBuf } },
+        { binding: 2, resource: { buffer: this.posBuf } }, { binding: 3, resource: { buffer: this.nrmBuf } },
+        { binding: 4, resource: { buffer: this.matsBuf } }, { binding: 5, resource: { buffer: this.lightBuf } },
+        { binding: 6, resource: { buffer: this.accumBuf } }, { binding: 7, resource: { buffer: this.auxBuf } },
+        { binding: 8, resource: this.texArray.createView({ dimension: '2d-array' }) },
+        { binding: 9, resource: this.sampler }, { binding: 10, resource: this.envTex.createView() },
+        { binding: 11, resource: { buffer: this.envCdf } },
+        { binding: 12, resource: this.hiArray.createView({ dimension: '2d-array' }) },
+      ],
+    });
+    this.resolveBind = d.createBindGroup({
+      layout: this.resolvePipe.getBindGroupLayout(0), entries: [
+        { binding: 0, resource: { buffer: this.postBuf } }, { binding: 1, resource: { buffer: this.accumBuf } },
+        { binding: 2, resource: { buffer: this.auxBuf } }, { binding: 3, resource: this.outTex.createView() },
+        { binding: 4, resource: { buffer: this.hdrBuf } },
+      ],
+    });
+    this.blitBind = d.createBindGroup({
+      layout: this.blitPipe.getBindGroupLayout(0), entries: [
+        { binding: 0, resource: this.outTex.createView() },
+        { binding: 1, resource: d.createSampler({ magFilter: 'linear', minFilter: 'linear' }) },
+      ],
+    });
+    this.dirtyBind = false;
+  }
+
+  writeFrame() {
+    const c = this.cam; if (!c) return false;
+    const f = new ArrayBuffer(256), fv = new Float32Array(f), fu = new Uint32Array(f);
+    const fwd = norm(c.fwd), right = norm(cross(fwd, c.up)), up = cross(right, fwd);
+    const fd = Math.max(0.05, c.focusDist);
+    const halfW = (c.sensorW / 2) / c.focalMm * fd, halfH = halfW * this.H / this.W;
+    const lensR = c.dof === false ? 0 : (c.focalMm / 1000) / c.fNumber / 2;
+    fv.set([...c.pos, lensR, ...right, halfW, ...up, halfH, ...fwd, fd], 0);
+    fu.set([this.W, this.H, this.frame, this.samples], 16);
+    fu.set([this.lightCount, this.maxBounces, this.roots[0], this.roots[1]], 20);
+    const e = this.env;
+    fv.set([...e.color, e.enabled ? 1 : 0, e.rotation, e.scale, e.w, e.h, this.spp, this.clampIndirect, this.fadeNext || 0, 0], 24);
+    this.fadeNext = 0;
+    this.device.queue.writeBuffer(this.frameBuf, 0, f);
+    return true;
+  }
+
+  writePost() {
+    const p = this.post, b = new ArrayBuffer(64), u = new Uint32Array(b), v = new Float32Array(b);
+    const lowSamples = this.samples < 64;
+    u.set([this.W, this.H, p.denoise && lowSamples ? 1 : 0, p.skin ? 1 : 0], 0);
+    v.set([...p.wb, p.exposure, p.falseColour ? 1 : 0, p.zebra || 0, p.sssRadius, performance.now() / 1000], 4);
+    this.device.queue.writeBuffer(this.postBuf, 0, b);
+  }
+
+  get converged() { return this.samples >= this.maxSamples; }
+
+  // trace (if not converged), resolve and present
+  render() {
+    if (!this.W || this.lost) return;
+    this.bind();
+    const d = this.device, enc = d.createCommandEncoder();
+    const gx = Math.ceil(this.W / 8), gy = Math.ceil(this.H / 8);
+    if (!this.converged && this.writeFrame()) {
+      const p = enc.beginComputePass(); p.setPipeline(this.tracePipe); p.setBindGroup(0, this.traceBind); p.dispatchWorkgroups(gx, gy); p.end();
+      this.samples += this.spp; this.frame++;
+    }
+    this.writePost();
+    const r = enc.beginComputePass(); r.setPipeline(this.resolvePipe); r.setBindGroup(0, this.resolveBind); r.dispatchWorkgroups(gx, gy); r.end();
+    const view = this.ctx.getCurrentTexture().createView();
+    const bp = enc.beginRenderPass({ colorAttachments: [{ view, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }] });
+    bp.setPipeline(this.blitPipe); bp.setBindGroup(0, this.blitBind); bp.draw(3); bp.end();
+    d.queue.submit([enc.finish()]);
+  }
+
+  // RGBA8 sRGB pixels of the current displayed (tone-mapped) image
+  async readPixels() {
+    const W = this.W, H = this.H, bpr = Math.ceil(W * 8 / 256) * 256;
+    const buf = this.device.createBuffer({ size: bpr * H, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    const enc = this.device.createCommandEncoder();
+    enc.copyTextureToBuffer({ texture: this.outTex }, { buffer: buf, bytesPerRow: bpr }, [W, H]);
+    this.device.queue.submit([enc.finish()]);
+    await buf.mapAsync(GPUMapMode.READ);
+    const src = new Uint16Array(buf.getMappedRange()), out = new Uint8ClampedArray(W * H * 4);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      const s = y * bpr / 2 + x * 4, o = (y * W + x) * 4;
+      for (let k = 0; k < 3; k++) out[o + k] = Math.round(Math.min(1, Math.max(0, half(src[s + k]))) * 255);
+      out[o + 3] = 255;
+    }
+    buf.unmap(); buf.destroy();
+    return new ImageData(out, W, H);
+  }
+
+  // linear exposed HDR (Float32Array rgba) for metering, histogram and false colour
+  async readHDR() {
+    const n = this.W * this.H * 16;
+    const buf = this.device.createBuffer({ size: n, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    const enc = this.device.createCommandEncoder();
+    enc.copyBufferToBuffer(this.hdrBuf, 0, buf, 0, n);
+    this.device.queue.submit([enc.finish()]);
+    await buf.mapAsync(GPUMapMode.READ);
+    const out = new Float32Array(buf.getMappedRange().slice(0));
+    buf.unmap(); buf.destroy();
+    return out;
+  }
+}
+
+function half(h) {
+  const s = (h & 0x8000) ? -1 : 1, e = (h >> 10) & 0x1f, f = h & 0x3ff;
+  if (e === 0) return s * Math.pow(2, -14) * (f / 1024);
+  if (e === 31) return f ? NaN : s * Infinity;
+  return s * Math.pow(2, e - 15) * (1 + f / 1024);
+}
+export const norm = v => { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] / l, v[1] / l, v[2] / l]; };
+export const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
