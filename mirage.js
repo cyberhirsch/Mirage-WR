@@ -113,7 +113,7 @@ export class Mirage {
     });
     this.sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat' });
     this.frameBuf = device.createBuffer({ size: 256, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    this.postBuf = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.postBuf = device.createBuffer({ size: 96, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
 
     this.static = null; this.dynamic = null;
     this.matData = new Float32Array(16); this.lightData = new Float32Array(24); this.lightCount = 0;
@@ -124,7 +124,7 @@ export class Mirage {
     this.cam = null; this.frame = 0; this.samples = 0; this.maxSamples = 1024; this.spp = 1; this.maxBounces = 3;
     // denoiser: 'atrous' (spatial), 'svgf' (spatial + temporal reprojection), 'oidn' (Open Image Denoise on the
     // converged image, a-trous before that); denoise: false switches all of them off
-    this.post = { denoise: true, denoiser: 'atrous', skin: true, sssRadius: 6, falseColour: false, zebra: 0, wb: [1, 1, 1], exposure: 1 };
+    this.post = { denoise: true, denoiser: 'atrous', skin: true, sssMm: [1.4, 0.6, 0.4], sssMix: [0.55, 0.35, 0.2], falseColour: false, zebra: 0, wb: [1, 1, 1], exposure: 1 };
     this.renderScale = 1; this.clampIndirect = 0;
     this.ensureTextures();
     this.dirtyBind = true;
@@ -416,10 +416,13 @@ export class Mirage {
   }
 
   writePost() {
-    const p = this.post, b = new ArrayBuffer(64), u = new Uint32Array(b), v = new Float32Array(b);
+    const p = this.post, b = new ArrayBuffer(96), u = new Uint32Array(b), v = new Float32Array(b);
     const dn = !p.denoise ? 0 : (p.denoiser === 'oidn' && this.oidnAt === this.samples ? 2 : 1);
     u.set([this.W, this.H, dn, p.skin ? 1 : 0], 0);
-    v.set([...p.wb, p.exposure, p.falseColour ? 1 : 0, p.zebra || 0, p.sssRadius, performance.now() / 1000], 4);
+    v.set([...p.wb, p.exposure, p.falseColour ? 1 : 0, p.zebra || 0, 0, performance.now() / 1000], 4);
+    // skin scatter widths (mm) and the camera's pixels per mm at 1 m (focal length in px / 1000)
+    const c = this.cam, pxPerMm1m = c ? c.focalMm / c.sensorW * this.W / 1000 : 0;
+    v.set([...(p.sssMm || [1.4, 0.6, 0.4]), pxPerMm1m, ...(p.sssMix || [0.55, 0.35, 0.2]), 0], 12);
     this.device.queue.writeBuffer(this.postBuf, 0, b);
   }
 

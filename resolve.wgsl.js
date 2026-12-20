@@ -4,7 +4,9 @@ export const RESOLVE_WGSL = /* wgsl */`
 struct Post {
   size: vec4u,        // width, height, denoise (0/1), skin sss (0/1)
   wb: vec4f,          // rgb white-balance gains, w = exposure scale
-  view: vec4f,        // x = false colour (0/1), y = zebra threshold (0 off), z = sss radius px, w = time
+  view: vec4f,        // x = false colour (0/1), y = zebra threshold (0 off), z = unused, w = time
+  sss: vec4f,         // rgb = width of the wide scattering lobe per channel in mm (Gaussian sigma), w = pixels per mm at 1 m
+  sssMix: vec4f,      // rgb = share of light in that wide lobe (the rest stays sharp)
 };
 @group(0) @binding(0) var<uniform> P: Post;
 @group(0) @binding(1) var<storage, read> accum: array<vec4f>;
@@ -21,6 +23,9 @@ fn rad(x: i32, y: i32) -> vec3f {
   if (P.size.z == 2u) { return den[p].rgb; }   // Open Image Denoise: full radiance
   return a.rgb / max(a.w, 1.0);
 }
+
+// mean first-hit albedo over all samples (one sample's would undo depth of field and antialiasing)
+fn albMean(p: u32) -> vec3f { return max(aux[3u * p + 2u].yzw / max(accum[p].w, 1.0), vec3f(0.02)); }
 
 fn aces(x: vec3f) -> vec3f {
   // ACES fitted (Narkowicz), close to UE's default filmic curve
@@ -51,35 +56,34 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   var c = rad(x, y);
   let a0 = aux[3u * pix]; let n0 = aux[3u * pix + 1u];
 
-  // skin: edge-aware subsurface blur on demodulated radiance
+  // skin: edge-aware subsurface blur on demodulated irradiance, sized in millimetres on the skin. Skin's diffusion
+  // profile (d'Eon & Luebke's six-Gaussian fit) keeps most light in narrow lobes and sends part of the red into a
+  // wide tail: modelled as sharp + one wide Gaussian per channel (width P.sss.rgb, share P.sssMix.rgb), converted to
+  // pixels by the hit distance (a0.w, m) and the camera's pixels per mm at 1 m. Taps span the red width, at most 15 x 15
   let skin = n0.w;
-  let doSkin = P.size.w == 1u && skin > 0.0;
-  if (doSkin) {
-    let alb0 = max(a0.rgb, vec3f(0.02));
-    var acc = vec3f(0.0); var wsum = 0.0;
-    let R = select(2, i32(max(P.view.z, 1.0)), doSkin);
-    let step = select(1, max(1, R / 3), doSkin);
+  if (P.size.w == 1u && skin > 0.0) {
+    let alb0 = albMean(pix);
+    let pxPerMm = P.sss.w / max(a0.w, 0.05);
+    let sig = max(P.sss.rgb * pxPerMm, vec3f(0.35));            // sigma in px per channel
+    let R = i32(min(ceil(2.5 * sig.r), 48.0));                 // reach: 2.5 sigma of red, at most 48 px
+    let step = max(1, (R + 6) / 7);
+    var acc = vec3f(0.0); var wsum = vec3f(0.0);
+    let inv2s2 = 1.0 / (2.0 * sig * sig);
     for (var j = -R; j <= R; j += step) {
       for (var i = -R; i <= R; i += step) {
         let xx = clamp(x + i, 0, i32(W) - 1); let yy = clamp(y + j, 0, i32(H) - 1);
         let q = u32(yy * i32(W) + xx);
         let a1 = aux[3u * q]; let n1 = aux[3u * q + 1u];
-        let wn = pow(max(dot(n0.xyz, n1.xyz), 0.0), select(64.0, 4.0, doSkin));
-        let wd = exp(-abs(a1.w - a0.w) / max(0.02 * a0.w, 1e-3));
+        if (n1.w <= 0.0) { continue; }                           // only skin feeds skin
+        let wn = pow(max(dot(n0.xyz, n1.xyz), 0.0), 2.0);       // soft: pores and fine normal detail still scatter
+        let wd = exp(-abs(a1.w - a0.w) / max(0.01 * a0.w + 0.004, 1e-3));   // ~4 mm + 1 % of distance: stops at silhouettes
         let r2 = f32(i * i + j * j);
-        let ws = exp(-r2 / max(f32(R * R) * 0.5, 1.0));
-        var w = wn * wd * ws;
-        if (doSkin) { w *= select(0.0, 1.0, n1.w > 0.0); }
-        let irr = rad(xx, yy) / max(a1.rgb, vec3f(0.02));
-        acc += irr * w; wsum += w;
+        let w = exp(-r2 * inv2s2) * (wn * wd);
+        acc += rad(xx, yy) / albMean(q) * w; wsum += w;
       }
     }
-    if (wsum > 0.0) {
-      let blurred = acc / wsum * alb0;
-      // skin: red scatters farther than green and blue
-      let k = select(vec3f(1.0), vec3f(0.85, 0.55, 0.45) * skin, doSkin);
-      c = mix(c, blurred, select(vec3f(1.0), k, doSkin));
-    }
+    let blurred = acc / max(wsum, vec3f(1e-6)) * alb0;
+    c = mix(c, blurred, select(vec3f(0.0), P.sssMix.rgb * skin, wsum.r > 0.0));
   }
 
   let e = c * P.wb.rgb * P.wb.w;

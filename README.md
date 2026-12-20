@@ -29,7 +29,8 @@ checked against Unreal within 1/3 stop.
   - `'oidn'`: Intel Open Image Denoise (via [oidn-webgpu](https://github.com/pissang/oidn-webgpu)) on the
     converged image, à-trous before that. Library and weights (about 4 MB) load from a CDN on first use;
     `oidnModuleUrl` and `oidnWeightsUrl` point elsewhere. About 0.3 s at 1557×876 on an RTX 3090.
-- **Resolve**: screen-space skin SSS, white balance, exposure, false colour, zebra; readback as sRGB pixels
+- **Resolve**: screen-space skin SSS sized in millimetres on the skin (`post.sssMm` widths, `post.sssMix`
+  shares; sharp plus one wide Gaussian per channel, after d'Eon and Luebke's skin fit), white balance, exposure, false colour, zebra; readback as sRGB pixels
   or HDR.
 
 ## Files

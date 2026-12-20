@@ -389,14 +389,16 @@ const SCENES = [
   },
   {
     name: 'Skin SSS',
-    about: 'Subsurface scattering on the skin material, lit by one hard key from the left. Left: plain diffuse. Middle and right: skin with SSS 0.5 and 1. Light scatters under the surface, red farther than green and blue, so the shadow edge turns soft and warm. Screen space, radius in pixels.',
-    aspect: 16 / 9, ev: 0, bounces: 4, skin: true, sssRadius: 28,
+    about: 'Subsurface scattering on the skin material: three head-sized spheres (18 cm) on an 85 mm lens at 1.5 m, one hard key from above left, cut by a flag into a sharp shadow edge. Left: plain diffuse. Middle and right: skin with SSS 0.5 and 1. Light scatters a few millimetres under the surface, red farther than green and blue, so the shadow edge turns soft and warm.',
+    aspect: 16 / 9, ev: 0, bounces: 4, skin: true,
     build() {
       const gb = geoBuilder();
-      cyclorama(gb, 0, { w: 8, d: 8, h: 4, r: 1.2 });
-      [-0.85, 0, 0.85].forEach((x, i) => sphere(gb, [x, 0.34, 0], 0.32, i + 1, 64, 48));
+      cyclorama(gb, 0, { w: 3, d: 3, h: 1.5, r: 0.4 });
+      [-0.24, 0, 0.24].forEach((x, i) => sphere(gb, [x, 0.09, 0], 0.09, i + 1, 96, 64));
       const tone = [0.78, 0.52, 0.42];
-      const kp = [-2.6, 0.9, 0.7], kn = norm(sub([0, 0.34, 0], kp));
+      // a flag above the frame cuts the key with a straight, hard shadow edge across all three: SSS shows there
+      quad(gb, [-1.2, 0.42, -1.2], [1.2, 0.42, -1.2], [1.2, 0.42, 0.2], [-1.2, 0.42, 0.2], 0, [0, 0, 0]);
+      const kp = [-0.5, 0.9, 0.5], kn = norm(sub([0, 0.09, 0], kp));
       return {
         geo: gb.build(),
         mats: [
@@ -405,9 +407,9 @@ const SCENES = [
           { albedo: tone, rough: 0.45, type: 1, sss: 0.5 },
           { albedo: tone, rough: 0.45, type: 1, sss: 1 },
         ],
-        lights: [rect(kp, kn, perp(kn), 0.12, 0.12, [420, 400, 380])],
+        lights: [rect(kp, kn, perp(kn), 0.04, 0.04, [420, 400, 380])],
         env: [0.015, 0.015, 0.018],
-        camera: cam([0, 0.75, 4.6], [0, 0.3, 0], 50),
+        camera: cam([0, 0.22, 1.5], [0, 0.08, 0], 85),
       };
     },
   },
@@ -488,7 +490,6 @@ function applySettings() {
   if (dn !== 'off' && r.post.denoiser !== dn) { r.post.denoiser = dn; r.oidnError = null; r.denoisedAt = -1; }
   $('denoiseHint').textContent = HINTS[dn];
   r.post.skin = !!SCENES[current].skin;
-  r.post.sssRadius = SCENES[current].sssRadius || 6;
   if (r.maxBounces !== b) { r.maxBounces = b; r.reset(); }
   const m = Number($('maxS').value);
   if (r.maxSamples !== m) { r.maxSamples = m; if (r.samples > m) r.reset(); }
