@@ -17,8 +17,8 @@ checked against Unreal within 1/3 stop.
 - **Camera**: physical (focal length in mm, sensor size, f-number, focus distance), depth of field.
 - **Geometry**: binned-SAH BVH (12 bins per axis); a static set plus a dynamic set that refits each frame,
   for skinned characters.
-- **Textures**: two texture arrays (1024 base, 2048 high-res from layer id 65536), since WebGPU has no
-  bindless textures.
+- **Textures**: one texture array per size class (512, 1024, 2048, 4096, 8192), since WebGPU has no bindless
+  textures. `addTexture` puts an image in the smallest class that holds it and returns `class * 65536 + layer`.
 - **Resolve**: denoise at low sample counts, screen-space skin SSS, white balance, exposure, false colour,
   zebra; readback as sRGB pixels or HDR.
 
@@ -43,7 +43,7 @@ const problem = await webgpuAvailable();
 if (problem) throw new Error(problem);
 
 const canvas = document.querySelector('canvas');
-const r = await Mirage.create(canvas, { texSize: 1024, hiTexSize: 2048 });
+const r = await Mirage.create(canvas);
 r.resize(canvas.width, canvas.height);
 
 // Geometry, per triangle: pos and nrm 9 floats, uv 6 floats (optional), mat 1 index.

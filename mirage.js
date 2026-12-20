@@ -47,11 +47,14 @@ function offsetNodes(nodes, nodeOffset, triOffset, reuse) {
   return out;
 }
 
-// material layer ids from here up address the high-res texture array (must match HI_LAYER in trace.wgsl.js)
-export const HI_LAYER = 65536;
+// Texture arrays by size class: WebGPU has no bindless textures and every layer of an array has one size, so each
+// power-of-two size from 512 to 8192 has its own array. A material's layer id = class * TEX_CLASS + layer
+// (must match trace.wgsl.js).
+export const TEX_SIZES = [512, 1024, 2048, 4096, 8192], TEX_CLASS = 65536;
+const TEX_BINDINGS = [8, 12, 13, 14, 15];
 
 export class Mirage {
-  static async create(canvas, { texSize = 1024, hiTexSize = 2048 } = {}) {
+  static async create(canvas) {
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) throw new Error('No WebGPU adapter');
     const lim = adapter.limits;
@@ -60,13 +63,15 @@ export class Mirage {
         maxStorageBufferBindingSize: lim.maxStorageBufferBindingSize,
         maxBufferSize: lim.maxBufferSize,
         maxTextureArrayLayers: lim.maxTextureArrayLayers,
+        maxTextureDimension2D: lim.maxTextureDimension2D,
       },
     });
-    const m = new Mirage(); m.hiTexSize = Math.min(hiTexSize, device.limits.maxTextureDimension2D); await m.init(device, canvas, texSize); m.adapterInfo = adapter.info || {}; return m;
+    const m = new Mirage(); await m.init(device, canvas); m.adapterInfo = adapter.info || {}; return m;
   }
 
-  async init(device, canvas, texSize) {
-    this.device = device; this.canvas = canvas; this.texSize = texSize;
+  async init(device, canvas) {
+    this.device = device; this.canvas = canvas;
+    this.texSizes = TEX_SIZES.filter(S => S <= device.limits.maxTextureDimension2D);
     this.ctx = canvas.getContext('webgpu');
     this.format = navigator.gpu.getPreferredCanvasFormat();
     this.ctx.configure({ device, format: this.format, alphaMode: 'opaque' });
@@ -93,7 +98,7 @@ export class Mirage {
 
     this.static = null; this.dynamic = null;
     this.matData = new Float32Array(16); this.lightData = new Float32Array(24); this.lightCount = 0;
-    this.layers = []; this.texArray = null; this.hiLayers = []; this.hiArray = null; this.hiTexSize ||= 2048;
+    this.texClasses = this.texSizes.map(S => ({ S, layers: [], fresh: new Set(), array: null }));
     this.env = { enabled: false, color: [0, 0, 0], rotation: 0, scale: 1, w: 1, h: 1 };
     this.envTex = device.createTexture({ size: [1, 1], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
     this.envCdf = this.buffer(new Float32Array([1, 1, 1, 1]), GPUBufferUsage.STORAGE);
@@ -187,45 +192,45 @@ export class Mirage {
   }
 
   // add an image (ImageBitmap, canvas, ImageData, <img>) as a texture layer; returns the layer id for a material.
-  // WebGPU has no bindless textures, so layers live in texture arrays, and every layer of an array has one size.
-  // Two arrays: images up to texSize go to the base array; larger ones (skin, coverage masks) to the high-res
-  // array at hiTexSize, with ids from HI_LAYER up. Images are resampled to the array size without premultiplying
-  // alpha: baked MetaHuman textures keep masks in alpha, and a 2D canvas would zero the colour under alpha 0
+  // The image goes to the smallest size class that holds it (larger than 8192: resampled to the largest class).
+  // Resampling (to a power of two) keeps alpha unpremultiplied: baked MetaHuman textures keep masks in alpha,
+  // and a 2D canvas would zero the colour under alpha 0
   addTexture(img) {
-    const w = Math.max(img.width || img.naturalWidth || 0, img.height || img.naturalHeight || 0);
-    const hi = w > this.texSize && this.hiTexSize > this.texSize;
-    const list = hi ? this.hiLayers : this.layers, S = hi ? this.hiTexSize : this.texSize, i = list.length;
-    list.push(null);
+    const w = Math.max(img.width || img.naturalWidth || 1, img.height || img.naturalHeight || 1);
+    let k = this.texSizes.findIndex(S => S >= w); if (k < 0) k = this.texSizes.length - 1;
+    const c = this.texClasses[k], i = c.layers.length, gen = this.texGen || 0;
+    c.layers.push(null);
     this.pending = (this.pending || 0) + 1;
-    const done = createImageBitmap(img, { resizeWidth: S, resizeHeight: S, resizeQuality: 'high', premultiplyAlpha: 'none', colorSpaceConversion: 'none' })
-      .then(b => { if (list[i] !== null) return; list[i] = b; if (hi) this.hiDirty = true; else this.texDirty = true; this.reset(); })
+    const done = createImageBitmap(img, { resizeWidth: c.S, resizeHeight: c.S, resizeQuality: 'high', premultiplyAlpha: 'none', colorSpaceConversion: 'none' })
+      .then(b => { if ((this.texGen || 0) !== gen) { b.close(); return; } c.layers[i] = b; c.fresh.add(i); this.reset(); })
       .catch(e => console.warn('texture', e))
       .finally(() => { this.pending--; });
     (this.loads || (this.loads = [])).push(done);
-    return hi ? HI_LAYER + i : i;
+    return k * TEX_CLASS + i;
   }
   async texturesReady() { await Promise.all(this.loads || []); }
-  clearTextures() { this.layers.length = 0; this.hiLayers.length = 0; this.texDirty = this.hiDirty = true; }
-  // GPU memory of the texture arrays in bytes (RGBA8, no mips)
-  textureBytes() { return 4 * (this.texSize ** 2 * Math.max(1, this.layers.length) + this.hiTexSize ** 2 * Math.max(1, this.hiLayers.length)); }
-
-  makeArray(old, layers, S) {
-    old?.destroy();
-    const t = this.device.createTexture({
-      size: [S, S, Math.max(1, layers.length)], format: 'rgba8unorm',
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
-    });
-    layers.forEach((img, i) => { if (img) this.device.queue.copyExternalImageToTexture({ source: img }, { texture: t, origin: [0, 0, i] }, [S, S]); });
-    this.dirtyBind = true;
-    return t;
+  // drop all texture layers (loads still in flight are discarded)
+  clearTextures() {
+    this.texGen = (this.texGen || 0) + 1; this.loads = [];
+    for (const c of this.texClasses) { for (const b of c.layers) b?.close?.(); c.layers = []; c.fresh.clear(); }
   }
+  // GPU memory of the texture arrays in bytes (RGBA8, no mips)
+  textureBytes() { return this.texClasses.reduce((s, c) => s + 4 * c.S * c.S * c.layers.length, 0); }
+  textureStats() { return this.texClasses.map(c => ({ size: c.S, layers: c.layers.length })); }
 
   ensureTextures() {
-    const n = Math.max(1, this.layers.length), nh = Math.max(1, this.hiLayers.length);
-    if (!this.texArray || this.texArray.depthOrArrayLayers !== n || this.texDirty) { this.texArray = this.makeArray(this.texArray, this.layers, this.texSize); this.texDirty = false; }
-    // an empty high-res array is a 1 px placeholder
-    const hs = this.hiLayers.length ? this.hiTexSize : 1;
-    if (!this.hiArray || this.hiArray.depthOrArrayLayers !== nh || this.hiArray.width !== hs || this.hiDirty) { this.hiArray = this.makeArray(this.hiArray, this.hiLayers, hs); this.hiDirty = false; }
+    for (const c of this.texClasses) {
+      const n = Math.max(1, c.layers.length), S = c.layers.length ? c.S : 1;   // an empty class is a 1 px placeholder
+      if (!c.array || c.array.depthOrArrayLayers !== n || c.array.width !== S) {
+        c.array?.destroy();
+        c.array = this.device.createTexture({ size: [S, S, n], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT });
+        c.layers.forEach((b, i) => { if (b) c.fresh.add(i); });
+        this.dirtyBind = true;
+      }
+      // upload only the layers that arrived since the last frame
+      for (const i of c.fresh) { const b = c.layers[i]; if (b) this.device.queue.copyExternalImageToTexture({ source: b }, { texture: c.array, origin: [0, 0, i] }, [S, S]); }
+      c.fresh.clear();
+    }
   }
 
   // ---------------- lights ----------------
@@ -321,10 +326,9 @@ export class Mirage {
         { binding: 2, resource: { buffer: this.posBuf } }, { binding: 3, resource: { buffer: this.nrmBuf } },
         { binding: 4, resource: { buffer: this.matsBuf } }, { binding: 5, resource: { buffer: this.lightBuf } },
         { binding: 6, resource: { buffer: this.accumBuf } }, { binding: 7, resource: { buffer: this.auxBuf } },
-        { binding: 8, resource: this.texArray.createView({ dimension: '2d-array' }) },
         { binding: 9, resource: this.sampler }, { binding: 10, resource: this.envTex.createView() },
         { binding: 11, resource: { buffer: this.envCdf } },
-        { binding: 12, resource: this.hiArray.createView({ dimension: '2d-array' }) },
+        ...TEX_SIZES.map((_, k) => ({ binding: TEX_BINDINGS[k], resource: (this.texClasses[k] || this.texClasses.at(-1)).array.createView({ dimension: '2d-array' }) })),
       ],
     });
     this.resolveBind = d.createBindGroup({

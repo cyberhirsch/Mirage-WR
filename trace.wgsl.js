@@ -25,11 +25,14 @@ struct Frame {
 @group(0) @binding(5) var<storage, read> lights: array<vec4f>;   // 6 per light
 @group(0) @binding(6) var<storage, read_write> accum: array<vec4f>;
 @group(0) @binding(7) var<storage, read_write> aux: array<vec4f>; // 2 per pixel: albedo+depth, normal+skin
-@group(0) @binding(8) var texs: texture_2d_array<f32>;
+@group(0) @binding(8) var tex512: texture_2d_array<f32>;          // texture arrays by size class (mirage.js TEX_SIZES)
 @group(0) @binding(9) var samp: sampler;
 @group(0) @binding(10) var envTex: texture_2d<f32>;
 @group(0) @binding(11) var<storage, read> envCdf: array<f32>;    // marginal (h) + conditional (w*h) CDFs
-@group(0) @binding(12) var texsHi: texture_2d_array<f32>;      // high-res layers, material ids from HI_LAYER up
+@group(0) @binding(12) var tex1k: texture_2d_array<f32>;
+@group(0) @binding(13) var tex2k: texture_2d_array<f32>;
+@group(0) @binding(14) var tex4k: texture_2d_array<f32>;
+@group(0) @binding(15) var tex8k: texture_2d_array<f32>;
 
 const PI = 3.14159265358979;
 const INF = 1e30;
@@ -54,10 +57,16 @@ fn matOf(tri: u32) -> u32 { return bitcast<u32>(triPos[3u * tri].w); }
 fn uvOf(k: u32) -> vec2f { return unpack2x16float(bitcast<u32>(triNrm[k].w)); }
 fn triUV(b: u32, u: f32, v: f32) -> vec2f { return uvOf(b) * (1.0 - u - v) + uvOf(b + 1u) * u + uvOf(b + 2u) * v; }
 
-const HI_LAYER = 65536.0;
+// layer id = size class * 65536 + layer (mirage.js TEX_CLASS)
 fn texSample(layer: f32, uv: vec2f) -> vec4f {
-  if (layer >= HI_LAYER) { return textureSampleLevel(texsHi, samp, fract(uv), i32(layer - HI_LAYER), 0.0); }
-  return textureSampleLevel(texs, samp, fract(uv), i32(layer), 0.0);
+  let id = u32(layer); let k = id >> 16u; let l = i32(id & 0xffffu); let t = fract(uv);
+  switch k {
+    case 0u: { return textureSampleLevel(tex512, samp, t, l, 0.0); }
+    case 1u: { return textureSampleLevel(tex1k, samp, t, l, 0.0); }
+    case 2u: { return textureSampleLevel(tex2k, samp, t, l, 0.0); }
+    case 3u: { return textureSampleLevel(tex4k, samp, t, l, 0.0); }
+    default: { return textureSampleLevel(tex8k, samp, t, l, 0.0); }
+  }
 }
 
 // alpha-tested materials (type 2 = cards): true when the hit is transparent.

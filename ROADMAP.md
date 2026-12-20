@@ -9,10 +9,10 @@ Status: **Done**, **Open**, **Planned**, **Idea**.
 | Five photometric light shapes, spot cones, barn doors | Done | Within 1/3 stop of Unreal |
 | Skin SSS, hair cards, eyes | Done | |
 | Dynamic BVH refit for skinned characters | Done | |
-| High-res texture array (2048) beside the 1024 base | Done | WebGPU has no bindless textures |
-| Brow and lash thickness after the 2048 change | Open | Check against Unreal |
+| Texture arrays per size class (512 to 8192) | Done | WebGPU has no bindless textures; LightStudio picks the size per quality level |
+| Brow and lash thickness after the 2048 change | Done | Widened strand masks |
 | Hair colour from Unreal's melanin parameters | Open | |
-| Load time with 2048 textures | Open | Measure |
+| Load time per texture size | Done | MetaHuman: 512 px 0.1 s / 15 MB, 4096 px 2.6 s / 516 MB, source (8192) 6.0 s / 900 MB |
 
 ## 0.6 — a library of its own
 
