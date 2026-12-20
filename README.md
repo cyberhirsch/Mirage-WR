@@ -1,4 +1,4 @@
-# Mirage WR — Mirage Web Renderer
+# Mirage Web Renderer
 
 A progressive path tracer for the browser, written in raw WebGPU (WGSL compute shaders), no framework.
 Part of the Mirage family: **Mirage RS** (CUDA/OptiX path tracer for Blender), **Mirage RT** (real time),
