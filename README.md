@@ -1,6 +1,7 @@
 # Mirage Web Renderer
 
 A progressive path tracer for the browser, written in raw WebGPU (WGSL compute shaders), no framework.
+**[Live demo](https://cyberhirsch.github.io/Mirage-WR/)**
 Part of the Mirage family: **Mirage RS** (CUDA/OptiX path tracer for Blender), **Mirage RT** (real time),
 **Mirage NPR** (stylised) and **Mirage WR** (this, the web).
 
@@ -82,8 +83,8 @@ end-to-end tests run; they are not yet part of this repository. See [ROADMAP.md]
 
 ## Links
 
-- Demo: [index.html](index.html); serve the folder over HTTP (`python -m http.server`) and open it in a
-  WebGPU browser.
+- **Live demo: https://cyberhirsch.github.io/Mirage-WR/** (needs a WebGPU browser). Locally: serve the folder
+  over HTTP (`python -m http.server`) and open [index.html](index.html).
 - [ROADMAP.md](ROADMAP.md)
 - WebGPU: [specification](https://www.w3.org/TR/webgpu/), [WGSL](https://www.w3.org/TR/WGSL/),
   [browser support](https://caniuse.com/webgpu)
