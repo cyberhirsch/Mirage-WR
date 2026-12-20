@@ -41,7 +41,8 @@ Status: **Done**, **Open**, **Planned**, **Idea**.
 | Unreal bloom | Done | UE 5 default Gaussian bloom from the engine source; not yet compared against an Unreal render |
 | Unreal vignette and lens flares | Planned | On by default in UE (vignette 0.4); both touch bloom, so a pixel match needs them |
 | Depth-of-field-safe denoiser guides | Planned | Depth and normal guides come from one lens sample: in out-of-focus areas the filter stops at edges that are not in the image (blotchy bokeh, faint outlines) and SVGF loses history. Average them over all samples, as albedo already is |
-| Texture mip maps and ray-cone LOD | Planned | Textures are sampled at mip 0 only, so 2048–4096 px hair and lash coverage masks alias into grainy, sparse strands (LightStudio caps them at 1024 for now). Mip chain per texture-array layer on upload, LOD from a ray cone for primary hits; also fixes moire on card stripes and shimmer of 8192 normal maps at a distance |
+| Texture mip maps and ray-cone LOD | Done | Mip chain per texture-array layer on upload (2x2 box); LOD from a ray cone on every hit, alpha-tested cards included, so 2048–4096 px coverage masks keep their average coverage. Demo scene "Texture Filtering". `mipmaps` and `lodBias` on the renderer |
+| Anisotropic texture filtering | Planned | Isotropic mips blur floors and cards at grazing angles; several taps along the footprint's long axis would keep them sharp |
 | Compressed textures (BC, ASTC) | Idea | Smaller downloads and GPU memory |
 | Transmission (glass, water) | Idea | |
 

@@ -417,6 +417,39 @@ const SCENES = [
     },
   },
   {
+    name: 'Texture Filtering',
+    about: 'A checkerboard floor running 400 m to the horizon, and a row of alpha-tested cards striped with 1-texel lines. Every texture has a mip chain; each camera ray carries a cone one pixel wide, and the cone\'s footprint on the surface picks the mip level. Far squares fade to grey instead of breaking into moire, and the thin card stripes keep their average coverage instead of turning into sparse grain.',
+    aspect: 16 / 9, ev: 0, bounces: 3,
+    build(r) {
+      const gb = geoBuilder(), n = [0, 1, 0], R = 200, T = 100;   // floor: 400 m, the texture repeats every 4 m
+      gb.tri([-R, 0, -R], [-R, 0, R], [R, 0, R], n, n, n, [0, 0], [0, T], [T, T], 0);
+      gb.tri([-R, 0, -R], [R, 0, R], [R, 0, -R], n, n, n, [0, 0], [T, T], [T, 0], 0);
+      // cards: 1 m x 1 m, facing the camera, receding along the left
+      for (let i = 0; i < 6; i++) {
+        const z = -2 - 3 * i, x = -1.6, f = [0, 0, 1];
+        gb.tri([x - 0.5, 0, z], [x + 0.5, 0, z], [x + 0.5, 1, z], f, f, f, [0, 1], [1, 1], [1, 0], 1);
+        gb.tri([x - 0.5, 0, z], [x + 0.5, 1, z], [x - 0.5, 1, z], f, f, f, [0, 1], [1, 0], [0, 0], 1);
+      }
+      const cv = document.createElement('canvas'); cv.width = cv.height = 512;
+      const g = cv.getContext('2d');
+      for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) { g.fillStyle = (x + y) & 1 ? '#f0f0f0' : '#202020'; g.fillRect(x * 64, y * 64, 64, 64); }
+      const checker = r.addTexture(cv);
+      // stripes: 1 texel of opaque colour every 4 texels, alpha 0 between (25 % coverage)
+      const id = new ImageData(2048, 2048), px = id.data;
+      for (let y = 0; y < 2048; y++) for (let x = 0; x < 2048; x++) {
+        const o = 4 * (y * 2048 + x); px[o] = 200; px[o + 1] = 140; px[o + 2] = 70; px[o + 3] = x % 4 === 0 ? 255 : 0;
+      }
+      const stripes = r.addTexture(id);
+      return {
+        geo: gb.build(),
+        mats: [{ albedo: [1, 1, 1], map: checker, rough: 0.8 }, { albedo: [1, 1, 1], map: stripes, rough: 0.6, type: 2 }],
+        lights: [rect([6, 8, 6], norm([-6, -8, -6]), perp(norm([-6, -8, -6])), 1.5, 1.5, [60, 58, 55])],
+        env: [0.25, 0.3, 0.4],
+        camera: cam([0, 1.2, 4], [0, 0.6, -8], 35),
+      };
+    },
+  },
+  {
     name: 'Light Shapes',
     about: 'Mirage WR\'s five photometric light shapes, left to right: sphere, rectangle, hexagon, ring and dish, mirrored in a glossy floor. Each emits from its front side only.',
     aspect: 16 / 9, ev: 0, bounces: 4,
@@ -469,7 +502,8 @@ function fit() {
 
 function load(i) {
   current = i;
-  const S = SCENES[i], sc = S.build();
+  r.clearTextures();
+  const S = SCENES[i], sc = S.build(r);
   aspect = S.aspect;
   document.querySelectorAll('.scenes button').forEach((b, j) => b.classList.toggle('on', j === i));
   $('about').textContent = S.about;

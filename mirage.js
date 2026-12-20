@@ -54,6 +54,17 @@ function offsetNodes(nodes, nodeOffset, triOffset, reuse) {
 // (must match trace.wgsl.js).
 export const TEX_SIZES = [512, 1024, 2048, 4096, 8192], TEX_CLASS = 65536;
 const TEX_BINDINGS = [8, 12, 13, 14, 15];
+// mip chain: each level is the 2x2 box average of the one above (one bilinear tap at the shared corner).
+// Plain average of the stored values: alpha (card coverage) stays exact on average; sRGB albedo is averaged encoded
+const MIP_WGSL = /* wgsl */`
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u)); return vec4f(p * 2.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn fs(@builtin(position) q: vec4f) -> @location(0) vec4f {
+  return textureSampleLevel(src, smp, q.xy * 2.0 / vec2f(textureDimensions(src)), 0.0);
+}`;
 
 export class Mirage {
   static async create(canvas) {
@@ -119,7 +130,14 @@ export class Mirage {
       fragment: { module: this.blitMod, entryPoint: 'fs', targets: [{ format: this.format }] },
       primitive: { topology: 'triangle-list' },
     });
-    this.sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat' });
+    this.sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat' });
+    const mipMod = device.createShaderModule({ code: MIP_WGSL });
+    this.mipPipe = device.createRenderPipeline({
+      layout: 'auto', vertex: { module: mipMod, entryPoint: 'vs' },
+      fragment: { module: mipMod, entryPoint: 'fs', targets: [{ format: 'rgba8unorm' }] },
+      primitive: { topology: 'triangle-list' },
+    });
+    this.mipSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
     this.frameBuf = device.createBuffer({ size: 256, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.postBuf = device.createBuffer({ size: 112, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
 
@@ -138,6 +156,7 @@ export class Mirage {
         sizes: [0.3, 1, 2, 10, 30, 64],                      // Bloom1..6 size, % of the view width
         tints: [0.3465, 0.138, 0.1176, 0.066, 0.066, 0.061].map(t => [t, t, t]) } };
     this.renderScale = 1; this.clampIndirect = 0;
+    this.mipmaps = true; this.lodBias = 0;   // texture filtering: mip levels from ray cones; bias in levels (+ = blurrier)
     this.ensureTextures();
     this.dirtyBind = true;
   }
@@ -247,8 +266,8 @@ export class Mirage {
     this.texGen = (this.texGen || 0) + 1; this.loads = [];
     for (const c of this.texClasses) { for (const b of c.layers) b?.close?.(); c.layers = []; c.fresh.clear(); }
   }
-  // GPU memory of the texture arrays in bytes (RGBA8, no mips)
-  textureBytes() { return this.texClasses.reduce((s, c) => s + 4 * c.S * c.S * c.layers.length, 0); }
+  // GPU memory of the texture arrays in bytes (RGBA8 with the full mip chain, 4/3 of mip 0)
+  textureBytes() { return this.texClasses.reduce((s, c) => s + Math.round(4 * c.S * c.S * c.layers.length * 4 / 3), 0); }
   textureStats() { return this.texClasses.map(c => ({ size: c.S, layers: c.layers.length })); }
 
   ensureTextures() {
@@ -256,14 +275,29 @@ export class Mirage {
       const n = Math.max(1, c.layers.length), S = c.layers.length ? c.S : 1;   // an empty class is a 1 px placeholder
       if (!c.array || c.array.depthOrArrayLayers !== n || c.array.width !== S) {
         c.array?.destroy();
-        c.array = this.device.createTexture({ size: [S, S, n], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT });
+        c.array = this.device.createTexture({ size: [S, S, n], mipLevelCount: Math.log2(S) + 1, format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT });
         c.layers.forEach((b, i) => { if (b) c.fresh.add(i); });
         this.dirtyBind = true;
       }
-      // upload only the layers that arrived since the last frame
-      for (const i of c.fresh) { const b = c.layers[i]; if (b) this.device.queue.copyExternalImageToTexture({ source: b }, { texture: c.array, origin: [0, 0, i] }, [S, S]); }
+      // upload only the layers that arrived since the last frame, then build their mip chains
+      const up = [];
+      for (const i of c.fresh) { const b = c.layers[i]; if (b) { this.device.queue.copyExternalImageToTexture({ source: b }, { texture: c.array, origin: [0, 0, i] }, [S, S]); up.push(i); } }
       c.fresh.clear();
+      if (up.length) this.buildMips(c.array, up);
     }
+  }
+
+  buildMips(tex, layers) {
+    const enc = this.device.createCommandEncoder(), lay = this.mipPipe.getBindGroupLayout(0);
+    for (const l of layers) {
+      for (let m = 1; m < tex.mipLevelCount; m++) {
+        const view = (lv) => tex.createView({ dimension: '2d', baseMipLevel: lv, mipLevelCount: 1, baseArrayLayer: l, arrayLayerCount: 1 });
+        const bg = this.device.createBindGroup({ layout: lay, entries: [{ binding: 0, resource: view(m - 1) }, { binding: 1, resource: this.mipSampler }] });
+        const pass = enc.beginRenderPass({ colorAttachments: [{ view: view(m), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] }] });
+        pass.setPipeline(this.mipPipe); pass.setBindGroup(0, bg); pass.draw(3); pass.end();
+      }
+    }
+    this.device.queue.submit([enc.finish()]);
   }
 
   // ---------------- lights ----------------
@@ -432,6 +466,7 @@ export class Mirage {
     fu.set([this.lightCount, this.maxBounces, this.roots[0], this.roots[1]], 20);
     const e = this.env;
     fv.set([...e.color, e.enabled ? 1 : 0, e.rotation, e.scale, e.w, e.h, this.spp, this.clampIndirect, this.fadeNext || 0, 0], 24);
+    fv.set([this.mipmaps === false ? 0 : 1, this.lodBias || 0, 0, 0], 36);
     this.fadeNext = 0;
     this.device.queue.writeBuffer(this.frameBuf, 0, f);
     return true;

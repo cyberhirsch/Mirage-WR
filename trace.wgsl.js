@@ -15,6 +15,7 @@ struct Frame {
   env: vec4f,         // rgb = uniform env radiance (nits), w = env map enabled (1) and rotation in x of envParams
   envParams: vec4f,   // x = rotation (radians), y = emission scale, z = env map width, w = env map height
   misc: vec4f,        // x = spp this frame, y = clamp indirect (nits, 0 = off), z = render mode (0 full), w = dynamic tri base
+  tex: vec4f,         // x = mip maps on (1) / mip 0 only (0), y = lod bias (levels)
 };
 
 @group(0) @binding(0) var<uniform> F: Frame;
@@ -57,26 +58,46 @@ fn matOf(tri: u32) -> u32 { return bitcast<u32>(triPos[3u * tri].w); }
 fn uvOf(k: u32) -> vec2f { return unpack2x16float(bitcast<u32>(triNrm[k].w)); }
 fn triUV(b: u32, u: f32, v: f32) -> vec2f { return uvOf(b) * (1.0 - u - v) + uvOf(b + 1u) * u + uvOf(b + 2u) * v; }
 
-// layer id = size class * 65536 + layer (mirage.js TEX_CLASS)
-fn texSample(layer: f32, uv: vec2f) -> vec4f {
+// ray cone (Akenine-Moeller et al., Ray Tracing Gems ch. 20): footprint width at the ray origin and spread angle.
+// Camera rays start at 0 width with one pixel's angle; every bounce widens the spread by the surface roughness
+var<private> coneW: f32;
+var<private> coneS: f32;
+
+// mip level for a 1 texel/uv-unit texture at a hit on triangle b (3 * tri) at distance t along d:
+// log2 of the footprint in texels; texSample adds log2 of the texture size.
+// Isotropic mips: the footprint's area (width^2 / cos) is matched, so grazing angles blur less than the long axis would ask
+fn texLod(b: u32, d: vec3f, t: f32) -> f32 {
+  let p0 = triPos[b].xyz;
+  let c = cross(triPos[b + 1u].xyz - p0, triPos[b + 2u].xyz - p0);
+  let pA = max(length(c), 1e-20);
+  let t0 = uvOf(b); let e1 = uvOf(b + 1u) - t0; let e2 = uvOf(b + 2u) - t0;
+  let tA = max(abs(e1.x * e2.y - e1.y * e2.x), 1e-20);
+  let w = max(coneW + coneS * t, 1e-12);
+  let cosT = max(abs(dot(c, d)) / pA, 1e-3);
+  return 0.5 * log2(tA / pA * w * w / cosT);
+}
+
+// layer id = size class * 65536 + layer (mirage.js TEX_CLASS); lod from texLod (mip 0 is 512 << class texels)
+fn texSample(layer: f32, uv: vec2f, lod: f32) -> vec4f {
   let id = u32(layer); let k = id >> 16u; let l = i32(id & 0xffffu); let t = fract(uv);
+  let lv = select(0.0, max(lod + 9.0 + f32(k) + F.tex.y, 0.0), F.tex.x > 0.5);
   switch k {
-    case 0u: { return textureSampleLevel(tex512, samp, t, l, 0.0); }
-    case 1u: { return textureSampleLevel(tex1k, samp, t, l, 0.0); }
-    case 2u: { return textureSampleLevel(tex2k, samp, t, l, 0.0); }
-    case 3u: { return textureSampleLevel(tex4k, samp, t, l, 0.0); }
-    default: { return textureSampleLevel(tex8k, samp, t, l, 0.0); }
+    case 0u: { return textureSampleLevel(tex512, samp, t, l, lv); }
+    case 1u: { return textureSampleLevel(tex1k, samp, t, l, lv); }
+    case 2u: { return textureSampleLevel(tex2k, samp, t, l, lv); }
+    case 3u: { return textureSampleLevel(tex4k, samp, t, l, lv); }
+    default: { return textureSampleLevel(tex8k, samp, t, l, lv); }
   }
 }
 
 // alpha-tested materials (type 2 = cards): true when the hit is transparent.
 // Stochastic: a hit survives with probability = coverage, so thin, partly covered strands average out over samples
-fn alphaCut(tri: u32, u: f32, v: f32) -> bool {
+fn alphaCut(tri: u32, u: f32, v: f32, d: vec3f, t: f32) -> bool {
   let m = matOf(tri) * 4u;
   if (u32(mats[m + 1u].z) != 2u) { return false; }
   let layer = mats[m].w;
   if (layer < 0.0) { return false; }
-  return texSample(layer, triUV(3u * tri, u, v)).a <= rnd();
+  return texSample(layer, triUV(3u * tri, u, v), texLod(3u * tri, d, t)).a <= rnd();
 }
 
 fn traceBVH(root: u32, o: vec3f, d: vec3f, tmax: f32, anyHit: bool, hit: ptr<function, Hit>) -> bool {
@@ -101,7 +122,7 @@ fn traceBVH(root: u32, o: vec3f, d: vec3f, tmax: f32, anyHit: bool, hit: ptr<fun
         let qv = cross(tv, e1); let v = dot(d, qv) * id; if (v < 0.0 || u + v > 1.0) { continue; }
         let t = dot(e2, qv) * id;
         if (t > 1e-4 && t < (*hit).t) {
-          if (alphaCut(i, u, v)) { continue; }
+          if (alphaCut(i, u, v, d, t)) { continue; }
           (*hit).t = t; (*hit).tri = i; (*hit).u = u; (*hit).v = v; (*hit).light = -1; found = true;
           if (anyHit) { return true; }
         }
@@ -269,15 +290,16 @@ fn surface(h: Hit, o: vec3f, d: vec3f) -> Surf {
   if (dot(ng, d) > 0.0) { ng = -ng; }
   if (dot(n, ng) < 0.0) { n = -n; }
   let uv = triUV(b, h.u, h.v);
+  let lod = texLod(b, d, h.t);
   let m = matOf(i) * 4u;
   let m0 = mats[m]; let m1 = mats[m + 1u]; let m2 = mats[m + 2u]; let m3 = mats[m + 3u];
   var alb = m0.rgb;
-  if (m0.w >= 0.0) { alb = alb * pow(texSample(m0.w, uv).rgb, vec3f(2.2)); }   // albedo layers are sRGB-encoded
+  if (m0.w >= 0.0) { alb = alb * pow(texSample(m0.w, uv, lod).rgb, vec3f(2.2)); }   // albedo layers are sRGB-encoded
   var rough = m1.x;
-  if (m2.w >= 0.0) { rough = rough * texSample(m2.w, uv).g; }
+  if (m2.w >= 0.0) { rough = rough * texSample(m2.w, uv, lod).g; }
   if (m1.w >= 0.0) {
     // tangent-space normal map; tangent from the triangle's uv gradient
-    let t2 = texSample(m1.w, uv).rgb * 2.0 - 1.0;
+    let t2 = texSample(m1.w, uv, lod).rgb * 2.0 - 1.0;
     let t0 = uvOf(b); let t1 = uvOf(b + 1u) - t0; let tq = uvOf(b + 2u) - t0;
     let du1 = t1.x; let du2 = tq.x; let dv1 = t1.y; let dv2 = tq.y;
     let r = du1 * dv2 - du2 * dv1;
@@ -467,6 +489,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     let lr = F.camPos.w * sqrt(rnd()); let lp = 2.0 * PI * rnd();
     var o = F.camPos.xyz + F.camRight.xyz * (lr * cos(lp)) + F.camUp.xyz * (lr * sin(lp));
     var d = normalize(focus - o);
+    coneW = 0.0; coneS = 2.0 * F.camUp.w / (F.camFwd.w * f32(H));   // one pixel's angle
 
     var thr = vec3f(1.0);
     var Lo = vec3f(0.0);
@@ -498,6 +521,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         break;
       }
       let s = surface(h, o, d);
+      coneW += coneS * h.t;   // footprint at this hit: shadow and bounce rays start with it
       let wo = -d;
       if (bounce == 0u) { albSum += s.albedo; }
       if (bounce == 0u && sIdx == 0u) {
@@ -533,6 +557,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         thr /= q;
       }
       prevPdf = pdf; prevP = s.p;
+      coneS += 2.0 * s.rough * s.rough;
       o = s.p + s.ng * 1e-4; d = wi;
     }
     if (F.misc.y > 0.0) { let m = max(Lo.r, max(Lo.g, Lo.b)); if (m > F.misc.y) { Lo *= F.misc.y / m; } }

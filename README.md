@@ -20,6 +20,11 @@ checked against Unreal within 1/3 stop.
   for skinned characters.
 - **Textures**: one texture array per size class (512, 1024, 2048, 4096, 8192), since WebGPU has no bindless
   textures. `addTexture` puts an image in the smallest class that holds it and returns `class * 65536 + layer`.
+  Every layer gets a full mip chain (2x2 box filter, +33 % memory). The mip level comes from a ray cone
+  (Ray Tracing Gems, ch. 20): a camera ray starts one pixel wide, each bounce widens it by the surface
+  roughness, and the footprint area on the triangle picks the level. Alpha-tested cards use the same level, so
+  thin strands keep their average coverage. `r.mipmaps = false` samples mip 0 only; `r.lodBias` shifts the level
+  (+1 = one level blurrier). Mips are isotropic: floors at grazing angles blur somewhat.
 - **Denoisers** (`post.denoiser`; `post.denoise = false` turns them off):
   - `'atrous'` (default): an edge-avoiding à-trous wavelet filter guided by variance. It filters irradiance
     (radiance divided by the mean first-hit albedo), so textures stay sharp, stops at normal and depth
